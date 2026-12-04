@@ -1,0 +1,529 @@
+import React, { useEffect, useState } from 'react';
+import { RotateCcw, Lightbulb } from 'lucide-react';
+import { soundFX } from '../../utils/sound';
+import { MiniGameProps } from './LuckGames';
+
+/* ==================== 5. MEMORY FLIP (4x4) ==================== */
+const MEMORY_TOKENS = ['ACE', 'GEM', 'BOLT', 'CROWN', 'STAR', 'FIRE', 'MOON', 'COIN'];
+
+interface MemoryCard {
+  id: number;
+  label: string;
+  flipped: boolean;
+  matched: boolean;
+}
+
+export const MemoryFlipGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const buildDeck = (): MemoryCard[] => {
+    const doubled = [...MEMORY_TOKENS, ...MEMORY_TOKENS];
+    for (let i = doubled.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [doubled[i], doubled[j]] = [doubled[j], doubled[i]];
+    }
+    return doubled.map((label, idx) => ({ id: idx, label, flipped: false, matched: false }));
+  };
+
+  const [cards, setCards] = useState<MemoryCard[]>(buildDeck);
+  const [selected, setSelected] = useState<number[]>([]);
+  const [moves, setMoves] = useState(0);
+  const [locked, setLocked] = useState(false);
+  const [finished, setFinished] = useState(false);
+
+  const handleFlip = (idx: number) => {
+    if (locked || finished || cards[idx].flipped || cards[idx].matched) return;
+    soundFX.playTap();
+    const updated = cards.map((c, i) => (i === idx ? { ...c, flipped: true } : c));
+    setCards(updated);
+
+    const nextSelected = [...selected, idx];
+    setSelected(nextSelected);
+
+    if (nextSelected.length === 2) {
+      const nextMoves = moves + 1;
+      setMoves(nextMoves);
+      setLocked(true);
+      const [first, second] = nextSelected;
+      if (updated[first].label === updated[second].label) {
+        soundFX.playCoin();
+        setTimeout(() => {
+          const matchedCards = updated.map((c, i) =>
+            i === first || i === second ? { ...c, matched: true } : c
+          );
+          setCards(matchedCards);
+          if (matchedCards.every((c) => c.matched)) {
+            setFinished(true);
+            const coins = nextMoves <= 11 ? 12 : nextMoves <= 15 ? 7 : 3;
+            soundFX.playWin();
+            onFinish({
+              coinsEarned: coins,
+              score: Math.max(100, 500 - nextMoves * 15),
+              won: nextMoves <= 15,
+              summary: `${nextMoves} moves · +${coins} Task Coins`,
+            });
+          }
+          setSelected([]);
+          setLocked(false);
+        }, 280);
+      } else {
+        setTimeout(() => {
+          const resetCards = updated.map((c, i) =>
+            i === first || i === second ? { ...c, flipped: false } : c
+          );
+          setCards(resetCards);
+          setSelected([]);
+          setLocked(false);
+        }, 620);
+      }
+    }
+  };
+
+  const restart = () => {
+    soundFX.playTap();
+    setCards(buildDeck());
+    setSelected([]);
+    setMoves(0);
+    setLocked(false);
+    setFinished(false);
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-4 py-1">
+      <div className="flex items-center justify-between w-full max-w-xs text-xs text-slate-300 tabular-nums">
+        <span>
+          {lang === 'hi' ? 'चालें:' : 'Moves:'} <strong className="text-white">{moves}</strong>
+        </span>
+        <span>
+          {lang === 'hi' ? 'जोड़े:' : 'Matched:'}{' '}
+          <strong className="text-sky-400">{cards.filter((c) => c.matched).length / 2}/8</strong>
+        </span>
+      </div>
+
+      <div className="grid grid-cols-4 gap-2 w-full max-w-xs">
+        {cards.map((card, idx) => (
+          <button
+            key={card.id}
+            onClick={() => handleFlip(idx)}
+            className={`aspect-square min-h-[54px] rounded-xl border font-display font-bold text-xs tracking-wider transition-all cursor-pointer ${
+              card.matched
+                ? 'bg-emerald-500/20 border-emerald-500/60 text-emerald-300'
+                : card.flipped
+                ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-500'
+            }`}
+          >
+            {card.flipped || card.matched ? card.label : '?'}
+          </button>
+        ))}
+      </div>
+
+      {finished && (
+        <button
+          onClick={restart}
+          className="min-h-[44px] px-6 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 cursor-pointer"
+        >
+          <RotateCcw className="w-4 h-4" />
+          {lang === 'hi' ? 'फिर से खेलें' : 'Play Again'}
+        </button>
+      )}
+    </div>
+  );
+};
+
+/* ==================== 6. VAULT CODE 100 (NUMBER GUESS) ==================== */
+export const NumberGuessGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const [target, setTarget] = useState(() => Math.floor(Math.random() * 100) + 1);
+  const [guess, setGuess] = useState('');
+  const [attempts, setAttempts] = useState<Array<{ val: number; hint: string }>>([]);
+  const [status, setStatus] = useState<'PLAYING' | 'WON' | 'LOST'>('PLAYING');
+  const MAX_TRIES = 6;
+
+  const submitGuess = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (status !== 'PLAYING') return;
+    const num = parseInt(guess, 10);
+    if (isNaN(num) || num < 1 || num > 100) return;
+
+    soundFX.playTap();
+    setGuess('');
+    const hint = num === target ? 'MATCH' : num < target ? 'HIGHER' : 'LOWER';
+    const nextAttempts = [{ val: num, hint }, ...attempts];
+    setAttempts(nextAttempts);
+
+    if (num === target) {
+      setStatus('WON');
+      const reward = Math.max(4, 14 - nextAttempts.length * 2);
+      soundFX.playWin();
+      onFinish({
+        coinsEarned: reward,
+        score: reward * 10,
+        won: true,
+        summary: `Cracked code ${target} in ${nextAttempts.length} tries (+${reward} Coins)`,
+      });
+    } else if (nextAttempts.length >= MAX_TRIES) {
+      setStatus('LOST');
+      soundFX.playLose();
+      onFinish({
+        coinsEarned: 0,
+        score: 0,
+        won: false,
+        summary: `Code was ${target}. 0 Coins earned.`,
+      });
+    }
+  };
+
+  const reset = () => {
+    setTarget(Math.floor(Math.random() * 100) + 1);
+    setAttempts([]);
+    setGuess('');
+    setStatus('PLAYING');
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-4 py-2 max-w-xs mx-auto">
+      <div className="text-xs text-slate-400 text-center tabular-nums">
+        {lang === 'hi'
+          ? `1 से 100 के बीच कोड खोजें · बचे प्रयास: ${MAX_TRIES - attempts.length}`
+          : `Crack the 1-100 code · Attempts left: ${MAX_TRIES - attempts.length}`}
+      </div>
+
+      <form onSubmit={submitGuess} className="flex gap-2 w-full">
+        <input
+          type="number"
+          min={1}
+          max={100}
+          value={guess}
+          onChange={(e) => setGuess(e.target.value)}
+          disabled={status !== 'PLAYING'}
+          placeholder="1 - 100"
+          className="flex-1 min-h-[46px] px-4 rounded-xl bg-slate-900 border border-slate-700 text-white font-mono text-center text-base focus:outline-none focus:border-amber-400"
+        />
+        <button
+          type="submit"
+          disabled={status !== 'PLAYING'}
+          className="min-h-[46px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-40 text-slate-950 font-bold text-sm cursor-pointer"
+        >
+          {lang === 'hi' ? 'चेक' : 'Check'}
+        </button>
+      </form>
+
+      <div className="w-full space-y-1.5 max-h-40 overflow-y-auto">
+        {attempts.map((a, i) => (
+          <div
+            key={i}
+            className="flex items-center justify-between px-3 py-2 rounded-lg bg-slate-800/70 border border-slate-700/60 text-xs tabular-nums"
+          >
+            <span className="font-mono font-bold text-white">{a.val}</span>
+            <span
+              className={
+                a.hint === 'MATCH'
+                  ? 'text-emerald-400 font-bold'
+                  : a.hint === 'HIGHER'
+                  ? 'text-amber-300'
+                  : 'text-sky-300'
+              }
+            >
+              {a.hint === 'MATCH'
+                ? 'Unlocked'
+                : a.hint === 'HIGHER'
+                ? lang === 'hi'
+                  ? 'बड़ा नंबर चुनें (Higher)'
+                  : 'Go Higher'
+                : lang === 'hi'
+                ? 'छोटा नंबर चुनें (Lower)'
+                : 'Go Lower'}
+            </span>
+          </div>
+        ))}
+      </div>
+
+      {status !== 'PLAYING' && (
+        <button
+          onClick={reset}
+          className="min-h-[44px] px-6 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 cursor-pointer"
+        >
+          <RotateCcw className="w-4 h-4" />
+          {lang === 'hi' ? 'नया कोड' : 'Play Again'}
+        </button>
+      )}
+    </div>
+  );
+};
+
+/* ==================== 7. MATH BLITZ 30s ==================== */
+interface MathQuestion {
+  prompt: string;
+  answer: number;
+  options: number[];
+}
+
+function makeMathQuestion(): MathQuestion {
+  const ops = ['+', '-', '×'];
+  const op = ops[Math.floor(Math.random() * ops.length)];
+  let a = Math.floor(Math.random() * 18) + 4;
+  let b = Math.floor(Math.random() * 14) + 2;
+  if (op === '-' && b > a) [a, b] = [b, a];
+  if (op === '×') {
+    a = Math.floor(Math.random() * 11) + 2;
+    b = Math.floor(Math.random() * 9) + 2;
+  }
+  const answer = op === '+' ? a + b : op === '-' ? a - b : a * b;
+  const set = new Set<number>([answer]);
+  while (set.size < 4) {
+    const delta = Math.floor(Math.random() * 11) - 5;
+    if (delta !== 0 && answer + delta >= 0) set.add(answer + delta);
+  }
+  const options = Array.from(set).sort(() => Math.random() - 0.5);
+  return { prompt: `${a} ${op} ${b}`, answer, options };
+}
+
+export const MathBlitzGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const [phase, setPhase] = useState<'READY' | 'PLAYING' | 'DONE'>('READY');
+  const [timeLeft, setTimeLeft] = useState(30);
+  const [score, setScore] = useState(0);
+  const [question, setQuestion] = useState<MathQuestion>(makeMathQuestion);
+
+  useEffect(() => {
+    if (phase !== 'PLAYING') return;
+    if (timeLeft <= 0) {
+      setPhase('DONE');
+      const coins = score < 2 ? 0 : Math.min(12, Math.floor(score / 2));
+      soundFX.playWin();
+      onFinish({
+        coinsEarned: coins,
+        score: score * 10,
+        won: score >= 7,
+        summary: `Solved ${score} equations · +${coins} Task Coins`,
+      });
+      return;
+    }
+    const timer = setTimeout(() => setTimeLeft((t) => t - 1), 1000);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, timeLeft]);
+
+  const start = () => {
+    soundFX.playTap();
+    setScore(0);
+    setTimeLeft(30);
+    setQuestion(makeMathQuestion());
+    setPhase('PLAYING');
+  };
+
+  const handleAnswer = (opt: number) => {
+    if (phase !== 'PLAYING') return;
+    if (opt === question.answer) {
+      soundFX.playCoin();
+      setScore((s) => s + 1);
+    } else {
+      soundFX.playLose();
+    }
+    setQuestion(makeMathQuestion());
+  };
+
+  if (phase === 'READY') {
+    return (
+      <div className="flex flex-col items-center gap-4 py-6 text-center">
+        <p className="text-sm text-slate-300 max-w-xs">
+          {lang === 'hi'
+            ? '30 सेकंड में अधिक से अधिक गणित के सवाल हल करें।'
+            : 'Answer as many arithmetic equations as you can in 30 seconds.'}
+        </p>
+        <button
+          onClick={start}
+          className="min-h-[48px] px-8 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer"
+        >
+          {lang === 'hi' ? 'शुरू करें' : 'Start 30s Sprint'}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col items-center gap-5 py-2 max-w-xs mx-auto">
+      <div className="flex items-center justify-between w-full text-xs text-slate-300 tabular-nums">
+        <span>
+          {lang === 'hi' ? 'समय:' : 'Time:'} <strong className="text-amber-400">{timeLeft}s</strong>
+        </span>
+        <span>
+          {lang === 'hi' ? 'स्कोर:' : 'Correct:'} <strong className="text-emerald-400">{score}</strong>
+        </span>
+      </div>
+
+      {phase === 'PLAYING' ? (
+        <>
+          <div className="w-full py-6 rounded-2xl bg-slate-900 border border-slate-700 text-center font-display font-bold text-3xl text-white tabular-nums">
+            {question.prompt} = ?
+          </div>
+          <div className="grid grid-cols-2 gap-3 w-full">
+            {question.options.map((opt) => (
+              <button
+                key={opt}
+                onClick={() => handleAnswer(opt)}
+                className="min-h-[52px] rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white font-mono font-bold text-lg tabular-nums cursor-pointer active:scale-95 transition-transform"
+              >
+                {opt}
+              </button>
+            ))}
+          </div>
+        </>
+      ) : (
+        <div className="flex flex-col items-center gap-4 py-4">
+          <div className="text-lg font-bold text-emerald-400 tabular-nums">
+            {score} {lang === 'hi' ? 'सही उत्तर!' : 'Correct Answers'}
+          </div>
+          <button
+            onClick={start}
+            className="min-h-[44px] px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4" />
+            {lang === 'hi' ? 'फिर से खेलें' : 'Play Again'}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ==================== 8. WORD CIPHER (WORD SCRAMBLE) ==================== */
+const WORD_BANK = [
+  { word: 'ARCADE', hint: 'Gaming hall or coin-op machine' },
+  { word: 'REWARD', hint: 'Prize earned from tasks' },
+  { word: 'TROPHY', hint: 'Victory cup for champions' },
+  { word: 'CIPHER', hint: 'Secret encoded message' },
+  { word: 'PUZZLE', hint: 'Brain teaser challenge' },
+  { word: 'VECTOR', hint: 'Sharp scalable graphics' },
+  { word: 'WALLET', hint: 'Stores your Task Coins' },
+  { word: 'STREAK', hint: 'Consecutive daily wins' },
+  { word: 'MATRIX', hint: 'Grid of rows and columns' },
+  { word: 'SHIELD', hint: 'Defensive armor item' },
+];
+
+function scrambleWord(w: string): string {
+  const arr = w.split('');
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr.join('') === w ? arr.reverse().join('') : arr.join('');
+}
+
+export const WordScrambleGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const [roundIdx, setRoundIdx] = useState(0);
+  const [deck, setDeck] = useState(() => [...WORD_BANK].sort(() => Math.random() - 0.5).slice(0, 5));
+  const [scrambled, setScrambled] = useState('');
+  const [input, setInput] = useState('');
+  const [solvedCount, setSolvedCount] = useState(0);
+  const [showHint, setShowHint] = useState(false);
+  const [done, setDone] = useState(false);
+
+  useEffect(() => {
+    if (deck[roundIdx]) {
+      setScrambled(scrambleWord(deck[roundIdx].word));
+      setShowHint(false);
+      setInput('');
+    }
+  }, [roundIdx, deck]);
+
+  const advance = (wasSolved: boolean) => {
+    const nextSolved = solvedCount + (wasSolved ? 1 : 0);
+    if (wasSolved) setSolvedCount(nextSolved);
+
+    if (roundIdx + 1 >= deck.length) {
+      setDone(true);
+      const coins = Math.min(10, nextSolved * 2);
+      soundFX.playWin();
+      onFinish({
+        coinsEarned: coins,
+        score: nextSolved * 100,
+        won: nextSolved >= 4,
+        summary: `Unscrambled ${nextSolved}/5 words · +${coins} Coins`,
+      });
+    } else {
+      setRoundIdx((r) => r + 1);
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (done) return;
+    if (input.trim().toUpperCase() === deck[roundIdx].word) {
+      soundFX.playCoin();
+      advance(true);
+    } else {
+      soundFX.playLose();
+    }
+  };
+
+  const restart = () => {
+    setDeck([...WORD_BANK].sort(() => Math.random() - 0.5).slice(0, 5));
+    setRoundIdx(0);
+    setSolvedCount(0);
+    setDone(false);
+  };
+
+  if (done) {
+    return (
+      <div className="flex flex-col items-center gap-4 py-6">
+        <p className="text-lg font-bold text-emerald-400 tabular-nums">
+          {solvedCount}/5 {lang === 'hi' ? 'शब्द सही किए!' : 'Words Decoded'}
+        </p>
+        <button
+          onClick={restart}
+          className="min-h-[44px] px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 cursor-pointer"
+        >
+          <RotateCcw className="w-4 h-4" />
+          {lang === 'hi' ? 'फिर से खेलें' : 'Play Again'}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col items-center gap-4 py-2 max-w-xs mx-auto">
+      <div className="flex items-center justify-between w-full text-xs text-slate-400 tabular-nums">
+        <span>Word {roundIdx + 1}/5</span>
+        <span>Solved: {solvedCount}</span>
+      </div>
+
+      <div className="w-full py-5 rounded-2xl bg-slate-900 border border-slate-700 text-center font-mono font-bold text-2xl tracking-[0.28em] text-amber-300">
+        {scrambled}
+      </div>
+
+      {showHint && <p className="text-xs text-sky-300 text-center">{deck[roundIdx]?.hint}</p>}
+
+      <form onSubmit={handleSubmit} className="flex gap-2 w-full">
+        <input
+          type="text"
+          value={input}
+          onChange={(e) => setInput(e.target.value)}
+          placeholder={lang === 'hi' ? 'सही शब्द लिखें...' : 'Type decoded word...'}
+          className="flex-1 min-h-[46px] px-3.5 rounded-xl bg-slate-900 border border-slate-700 text-white uppercase font-mono text-sm focus:outline-none focus:border-amber-400"
+        />
+        <button
+          type="submit"
+          className="min-h-[46px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer"
+        >
+          OK
+        </button>
+      </form>
+
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => setShowHint(true)}
+          className="min-h-[40px] px-3.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+        >
+          <Lightbulb className="w-3.5 h-3.5 text-amber-400" />
+          Hint
+        </button>
+        <button
+          type="button"
+          onClick={() => advance(false)}
+          className="min-h-[40px] px-3.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 text-xs font-semibold cursor-pointer"
+        >
+          Skip Word
+        </button>
+      </div>
+    </div>
+  );
+};

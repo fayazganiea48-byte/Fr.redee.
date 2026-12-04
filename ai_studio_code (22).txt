@@ -1,0 +1,638 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { X, Tv, CheckCircle2, Coins, Play, AlertCircle, Volume2, VolumeX } from 'lucide-react';
+import { AdMobConfig } from '../types';
+import { soundFX } from '../utils/sound';
+import { GoogleAdUnit } from './GoogleAdUnit';
+
+interface AdMobRewardModalProps {
+  open: boolean;
+  lang: 'en' | 'hi';
+  config: AdMobConfig;
+  adsWatchedToday: number;
+  onClose: () => void;
+  onClaimAdReward: () => Promise<{ ok: boolean; reward?: number; error?: string }>;
+}
+
+interface GoogleImaNamespace {
+  AdDisplayContainer: new (container: HTMLElement, video: HTMLVideoElement) => {
+    initialize: () => void;
+    destroy: () => void;
+  };
+  AdsLoader: new (container: unknown) => {
+    addEventListener: (type: string, cb: (evt: unknown) => void, capture?: boolean) => void;
+    requestAds: (req: unknown) => void;
+    destroy: () => void;
+  };
+  AdsRequest: new () => {
+    adTagUrl: string;
+    linearAdSlotWidth: number;
+    linearAdSlotHeight: number;
+  };
+  AdsRenderingSettings: new () => {
+    restoreCustomPlaybackStateOnAdBreakComplete: boolean;
+  };
+  AdsManagerLoadedEvent: { Type: { ADS_MANAGER_LOADED: string } };
+  AdErrorEvent: { Type: { AD_ERROR: string } };
+  AdEvent: {
+    Type: {
+      STARTED: string;
+      COMPLETE: string;
+      SKIPPED: string;
+      ALL_ADS_COMPLETED: string;
+    };
+  };
+  ViewMode: { NORMAL: string };
+}
+
+declare global {
+  interface Window {
+    AndroidAdMob?: {
+      showRewardedAd?: (unitId: string) => Promise<boolean> | boolean;
+    };
+    google?: {
+      ima?: GoogleImaNamespace;
+    };
+    adsbygoogle?: unknown[];
+    adBreak?: (opts: Record<string, unknown>) => void;
+    adConfig?: (opts: Record<string, unknown>) => void;
+    googletag?: {
+      cmd: Array<() => void>;
+      defineOutOfPageSlot: (path: string, format: unknown) => unknown;
+      enums: { OutOfPageFormat: { REWARDED: unknown } };
+      pubads: () => {
+        addEventListener: (event: string, cb: (e: { makeRewardedVisible?: () => void }) => void) => void;
+      };
+      enableServices: () => void;
+      display: (slot: unknown) => void;
+      destroySlots: (slots?: unknown[]) => void;
+    };
+  }
+}
+
+function loadExternalScript(src: string, attrs?: Record<string, string>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[src="${src}"]`);
+    if (existing) {
+      resolve();
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    if (attrs) {
+      Object.entries(attrs).forEach(([k, v]) => script.setAttribute(k, v));
+    }
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error(`Blocked or offline while loading ${src}.`));
+    document.head.appendChild(script);
+  });
+}
+
+export const AdMobRewardModal: React.FC<AdMobRewardModalProps> = ({
+  open,
+  lang,
+  config,
+  adsWatchedToday,
+  onClose,
+  onClaimAdReward,
+}) => {
+  const adContainerRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const adsManagerRef = useRef<{
+    init: (w: number, h: number, mode: string) => void;
+    start: () => void;
+    destroy: () => void;
+    setVolume: (v: number) => void;
+    getRemainingTime: () => number;
+  } | null>(null);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const previewTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const [adState, setAdState] = useState<
+    'READY' | 'LOADING' | 'PLAYING' | 'PREVIEW_AD' | 'COMPLETED' | 'ERROR'
+  >('READY');
+  const [remainingSec, setRemainingSec] = useState<number | null>(null);
+  const [muted, setMuted] = useState(true);
+  const [claiming, setClaiming] = useState(false);
+  const [claimedReward, setClaimedReward] = useState<number | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [needsPreviewFallback, setNeedsPreviewFallback] = useState(false);
+
+  const cleanupAds = () => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+    if (previewTimerRef.current) {
+      clearInterval(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+    if (adsManagerRef.current) {
+      try {
+        adsManagerRef.current.destroy();
+      } catch {
+        // ignore cleanup error
+      }
+      adsManagerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    if (!open) {
+      cleanupAds();
+      return;
+    }
+    setAdState('READY');
+    setRemainingSec(null);
+    setClaimedReward(null);
+    setErrorMsg(null);
+    setNeedsPreviewFallback(false);
+    const t = setTimeout(() => {
+      startRealAd();
+    }, 50);
+    return () => {
+      clearTimeout(t);
+      cleanupAds();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  if (!open) return null;
+
+  const startTestPreviewAd = () => {
+    cleanupAds();
+    setErrorMsg(null);
+    setNeedsPreviewFallback(false);
+    setAdState('PREVIEW_AD');
+    let sec = 10;
+    setRemainingSec(sec);
+    previewTimerRef.current = setInterval(() => {
+      sec -= 1;
+      setRemainingSec(sec);
+      if (sec <= 0) {
+        if (previewTimerRef.current) {
+          clearInterval(previewTimerRef.current);
+          previewTimerRef.current = null;
+        }
+        setAdState('COMPLETED');
+      }
+    }, 1000);
+  };
+
+  const tryAdSenseH5 = async (clientId: string): Promise<boolean> => {
+    const src = `https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${encodeURIComponent(
+      clientId
+    )}`;
+    await loadExternalScript(src, { crossorigin: 'anonymous' });
+
+    window.adsbygoogle = window.adsbygoogle || [];
+    if (!window.adBreak) {
+      window.adBreak = (o: Record<string, unknown>) => {
+        window.adsbygoogle?.push(o);
+      };
+      window.adConfig = (o: Record<string, unknown>) => {
+        window.adsbygoogle?.push(o);
+      };
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const timeout = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      }, 1400);
+
+      const triggerBreak = () => {
+        window.adBreak?.({
+          type: 'reward',
+          name: 'fr_redee_reward_50',
+          beforeReward: (showAdFn: () => void) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            setAdState('PLAYING');
+            showAdFn();
+            resolve(true);
+          },
+          adViewed: () => {
+            setAdState('COMPLETED');
+          },
+          adDismissed: () => {
+            setAdState('ERROR');
+            setErrorMsg('Ad closed early before earning reward.');
+          },
+          adBreakDone: (info: { breakStatus?: string }) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              if (info?.breakStatus === 'viewed') {
+                setAdState('COMPLETED');
+                resolve(true);
+              } else {
+                resolve(false);
+              }
+            }
+          },
+        });
+      };
+
+      try {
+        window.adConfig?.({
+          preloadAdBreaks: 'on',
+          onReady: () => {
+            triggerBreak();
+          },
+        });
+        setTimeout(() => {
+          if (!settled) triggerBreak();
+        }, 900);
+      } catch {
+        clearTimeout(timeout);
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      }
+    });
+  };
+
+  const startRealAd = async () => {
+    setErrorMsg(null);
+    setNeedsPreviewFallback(false);
+    setAdState('LOADING');
+
+    try {
+      if (window.AndroidAdMob?.showRewardedAd) {
+        const completed = await Promise.resolve(
+          window.AndroidAdMob.showRewardedAd(config.rewardedUnitId)
+        );
+        if (completed) {
+          setAdState('COMPLETED');
+        } else {
+          setAdState('ERROR');
+          setErrorMsg('Ad was closed before completion.');
+        }
+        return;
+      }
+
+      if (
+        (config.provider === 'adsense_h5' || config.provider === 'android_admob') &&
+        config.adsenseClientId.startsWith('ca-pub-')
+      ) {
+        try {
+          const served = await tryAdSenseH5(config.adsenseClientId);
+          if (served) return;
+        } catch {
+          // AdSense blocked or unreachable in preview iframe
+        }
+
+        startTestPreviewAd();
+        return;
+      }
+
+      if (config.provider === 'gpt_rewarded') {
+        if (!config.gptAdUnitPath) {
+          setAdState('ERROR');
+          setErrorMsg('Enter your Google Ad Manager GPT Ad Unit path in Admin Panel.');
+          return;
+        }
+        await loadExternalScript('https://securepubads.g.doubleclick.net/tag/js/gpt.js');
+        const gpt = window.googletag;
+        if (!gpt) throw new Error('GPT SDK unavailable.');
+
+        gpt.cmd = gpt.cmd || [];
+        gpt.cmd.push(() => {
+          const slot = gpt.defineOutOfPageSlot(
+            config.gptAdUnitPath,
+            gpt.enums.OutOfPageFormat.REWARDED
+          );
+          if (!slot) {
+            setAdState('ERROR');
+            setNeedsPreviewFallback(true);
+            setErrorMsg('GPT Rewarded slot is unavailable in this preview iframe.');
+            return;
+          }
+          const pubads = gpt.pubads();
+          pubads.addEventListener('rewardedSlotReady', (evt) => {
+            setAdState('PLAYING');
+            evt.makeRewardedVisible?.();
+          });
+          pubads.addEventListener('rewardedSlotGranted', () => {
+            setAdState('COMPLETED');
+            gpt.destroySlots([slot]);
+          });
+          pubads.addEventListener('rewardedSlotClosed', () => {
+            setAdState((curr) => (curr === 'COMPLETED' ? 'COMPLETED' : 'ERROR'));
+            gpt.destroySlots([slot]);
+          });
+          gpt.enableServices();
+          gpt.display(slot);
+        });
+        return;
+      }
+
+      if (!config.vastTagUrl) {
+        setAdState('ERROR');
+        setNeedsPreviewFallback(true);
+        setErrorMsg(
+          lang === 'hi'
+            ? 'Koi VAST Tag URL set nahi hai. Test Ad chala kar +50 Coins check karein.'
+            : 'No VAST Tag URL configured. Run the Test Ad below to verify the +50 Coins flow.'
+        );
+        return;
+      }
+
+      await loadExternalScript('https://imasdk.googleapis.com/js/sdkloader/ima3.js');
+      const ima = window.google?.ima;
+      if (!ima || !adContainerRef.current || !videoRef.current) {
+        throw new Error('Google IMA SDK could not initialize.');
+      }
+
+      const adDisplayContainer = new ima.AdDisplayContainer(
+        adContainerRef.current,
+        videoRef.current
+      );
+      adDisplayContainer.initialize();
+
+      const adsLoader = new ima.AdsLoader(adDisplayContainer);
+
+      adsLoader.addEventListener(
+        ima.AdsManagerLoadedEvent.Type.ADS_MANAGER_LOADED,
+        (event: unknown) => {
+          const loadedEvt = event as {
+            getAdsManager: (
+              content: HTMLVideoElement,
+              settings: unknown
+            ) => typeof adsManagerRef.current & {
+              addEventListener: (type: string, cb: () => void) => void;
+            };
+          };
+          const renderingSettings = new ima.AdsRenderingSettings();
+          renderingSettings.restoreCustomPlaybackStateOnAdBreakComplete = true;
+
+          const manager = loadedEvt.getAdsManager(videoRef.current!, renderingSettings);
+          adsManagerRef.current = manager;
+
+          manager.addEventListener(ima.AdErrorEvent.Type.AD_ERROR, () => {
+            cleanupAds();
+            startTestPreviewAd();
+          });
+
+          manager.addEventListener(ima.AdEvent.Type.STARTED, () => {
+            setAdState('PLAYING');
+            manager.setVolume(muted ? 0 : 0.8);
+            pollRef.current = setInterval(() => {
+              if (adsManagerRef.current) {
+                const rem = Math.ceil(adsManagerRef.current.getRemainingTime());
+                if (rem >= 0 && Number.isFinite(rem)) {
+                  setRemainingSec(rem);
+                }
+              }
+            }, 300);
+          });
+
+          manager.addEventListener(ima.AdEvent.Type.COMPLETE, () => {
+            cleanupAds();
+            setAdState('COMPLETED');
+            setRemainingSec(0);
+          });
+
+          manager.addEventListener(ima.AdEvent.Type.SKIPPED, () => {
+            cleanupAds();
+            setAdState('ERROR');
+            setErrorMsg('Ad was skipped before completion.');
+          });
+
+          const width = adContainerRef.current?.clientWidth || 360;
+          const height = adContainerRef.current?.clientHeight || 220;
+          manager.init(width, height, ima.ViewMode.NORMAL);
+          manager.start();
+        },
+        false
+      );
+
+      adsLoader.addEventListener(
+        ima.AdErrorEvent.Type.AD_ERROR,
+        () => {
+          cleanupAds();
+          startTestPreviewAd();
+        },
+        false
+      );
+
+      const adsRequest = new ima.AdsRequest();
+      adsRequest.adTagUrl = config.vastTagUrl;
+      adsRequest.linearAdSlotWidth = adContainerRef.current.clientWidth || 360;
+      adsRequest.linearAdSlotHeight = adContainerRef.current.clientHeight || 220;
+      adsLoader.requestAds(adsRequest);
+    } catch {
+      startTestPreviewAd();
+    }
+  };
+
+  const toggleAdAudio = () => {
+    const nextMuted = !muted;
+    setMuted(nextMuted);
+    if (adsManagerRef.current) {
+      adsManagerRef.current.setVolume(nextMuted ? 0 : 0.8);
+    }
+    if (videoRef.current) {
+      videoRef.current.muted = nextMuted;
+    }
+  };
+
+  const handleClaim = async () => {
+    if (adState !== 'COMPLETED' || claiming || claimedReward !== null) return;
+    setClaiming(true);
+    setErrorMsg(null);
+    const res = await onClaimAdReward();
+    setClaiming(false);
+    if (res.ok) {
+      soundFX.playWin();
+      setClaimedReward(res.reward ?? config.rewardCoins);
+    } else {
+      setErrorMsg(res.error || 'Could not credit ad reward.');
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/85 backdrop-blur-sm">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Google Rewarded Ad"
+        className="w-full max-w-lg rounded-2xl bg-[#0e1526] border border-slate-800 shadow-2xl overflow-hidden"
+      >
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+          <div className="flex items-center gap-2 min-w-0">
+            <Tv className="w-4 h-4 text-amber-400 shrink-0" />
+            <div className="min-w-0">
+              <h3 className="font-display font-bold text-base text-white truncate">
+                {lang === 'hi'
+                  ? `Google AdMob (+${config.rewardCoins} कॉइन)`
+                  : `Google AdMob (+${config.rewardCoins} Coins)`}
+              </h3>
+              <p className="text-[11px] text-slate-400 font-mono truncate">
+                {config.rewardedUnitId || config.adsenseClientId} · {adsWatchedToday}/{config.dailyLimit} today
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {adState === 'PLAYING' && (
+              <button
+                onClick={toggleAdAudio}
+                aria-label="Toggle ad audio"
+                className="min-h-[36px] min-w-[36px] rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 flex items-center justify-center cursor-pointer"
+              >
+                {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+            )}
+            <button
+              onClick={() => {
+                cleanupAds();
+                onClose();
+              }}
+              aria-label="Close ad"
+              className="min-h-[36px] min-w-[36px] rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-400 flex items-center justify-center cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div className="relative w-full min-h-[240px] rounded-2xl bg-black border border-slate-800 overflow-hidden flex items-center justify-center">
+            <video ref={videoRef} playsInline muted={muted} className="w-full h-56 object-contain" />
+            <div ref={adContainerRef} className="absolute inset-0 w-full h-full" />
+
+            {adState === 'READY' && (
+              <div className="absolute inset-0 bg-slate-950/95 flex flex-col items-center justify-center gap-3 p-5 text-center">
+                <p className="text-xs text-slate-300 max-w-xs">
+                  {lang === 'hi'
+                    ? `Google AdMob विज्ञापन पूरा देखने पर तुरंत +${config.rewardCoins} टास्क कॉइन मिलेंगे।`
+                    : `Watch the Google AdMob advertisement to unlock +${config.rewardCoins} Task Coins.`}
+                </p>
+                <div className="text-[10px] font-mono text-amber-300/90">
+                  Unit: {config.rewardedUnitId}
+                </div>
+                <button
+                  onClick={startRealAd}
+                  className="min-h-[46px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 cursor-pointer"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  {lang === 'hi' ? 'AdMob ऐड चलाएं' : 'Watch Rewarded Ad'}
+                </button>
+              </div>
+            )}
+
+            {adState === 'LOADING' && (
+              <div className="absolute inset-0 bg-slate-950/95 flex flex-col items-center justify-center gap-2 text-xs text-slate-300 p-4 text-center">
+                <div className="w-6 h-6 border-2 border-amber-400 border-t-transparent rounded-full animate-spin" />
+                <span>Connecting to Google AdMob ({config.adsenseClientId})...</span>
+              </div>
+            )}
+
+            {adState === 'PREVIEW_AD' && (
+              <div className="absolute inset-0 bg-slate-950 flex flex-col items-center justify-center gap-3 p-4 text-center overflow-y-auto">
+                <div className="w-12 h-12 rounded-full border-2 border-amber-400 bg-amber-500/10 flex items-center justify-center font-mono font-bold text-base text-amber-300 tabular-nums shrink-0">
+                  {remainingSec ?? 10}s
+                </div>
+                <div className="text-sm font-bold text-white">
+                  {lang === 'hi' ? 'AdMob प्रीव्यू चल रहा है' : 'AdMob Preview Playing'}
+                </div>
+                <div className="text-[11px] font-mono text-slate-400">
+                  Unit: {config.rewardedUnitId}
+                </div>
+                {config.adsenseSlotId && config.adsenseClientId && (
+                  <GoogleAdUnit
+                    client={config.adsenseClientId}
+                    slot={config.adsenseSlotId}
+                    className="w-full max-w-sm"
+                  />
+                )}
+                <div className="w-full max-w-xs h-1.5 rounded-full bg-slate-800 overflow-hidden shrink-0">
+                  <div
+                    className="h-full bg-amber-500 transition-all duration-500"
+                    style={{ width: `${Math.round(((10 - (remainingSec ?? 10)) / 10) * 100)}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {adState === 'COMPLETED' && (
+              <div className="absolute inset-0 bg-slate-950/95 flex flex-col items-center justify-center gap-2 p-5 text-center">
+                <CheckCircle2 className="w-10 h-10 text-emerald-400" />
+                <div className="font-display font-bold text-lg text-white">
+                  {claimedReward !== null
+                    ? `+${claimedReward} Task Coins Added!`
+                    : lang === 'hi'
+                    ? 'विज्ञापन पूरा हुआ!'
+                    : 'Ad Completed!'}
+                </div>
+              </div>
+            )}
+
+            {adState === 'ERROR' && (
+              <div className="absolute inset-0 bg-slate-950/95 flex flex-col items-center justify-center gap-3 p-5 text-center">
+                <AlertCircle className="w-7 h-7 text-amber-400 shrink-0" />
+                <p className="text-xs text-slate-300 max-w-sm leading-relaxed">{errorMsg}</p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {needsPreviewFallback && (
+                    <button
+                      onClick={startTestPreviewAd}
+                      className="min-h-[42px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold cursor-pointer"
+                    >
+                      {lang === 'hi'
+                        ? `टेस्ट ऐड चलाएं (+${config.rewardCoins} कॉइन)`
+                        : `Run 10s Test Ad (+${config.rewardCoins} Coins)`}
+                    </button>
+                  )}
+                  <button
+                    onClick={startRealAd}
+                    className="min-h-[42px] px-4 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold cursor-pointer"
+                  >
+                    Retry Live Ad
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {adState === 'PLAYING' && remainingSec !== null && (
+            <div className="text-xs text-center text-slate-400 tabular-nums">
+              Ad finishes in <strong className="text-amber-400">{remainingSec}s</strong>
+            </div>
+          )}
+
+          {claimedReward !== null ? (
+            <button
+              onClick={onClose}
+              className="w-full min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer"
+            >
+              {lang === 'hi' ? 'हो गया' : 'Back to Arcade'}
+            </button>
+          ) : (
+            <button
+              onClick={handleClaim}
+              disabled={adState !== 'COMPLETED' || claiming}
+              className="w-full min-h-[46px] rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              <Coins className="w-4 h-4" />
+              {claiming
+                ? 'Crediting...'
+                : adState === 'COMPLETED'
+                ? lang === 'hi'
+                  ? `+${config.rewardCoins} कॉइन क्लेम करें`
+                  : `Claim +${config.rewardCoins} Coins`
+                : lang === 'hi'
+                ? 'पूरा विज्ञापन देखने के बाद क्लेम खुलेगा'
+                : 'Complete Ad to Unlock Reward'}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

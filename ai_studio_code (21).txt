@@ -1,0 +1,300 @@
+import React, { useState } from 'react';
+import { X, Copy, Check, Trophy, Gift, CalendarCheck2, Languages, ArrowRightLeft, ShieldCheck, Cloud, LogOut } from 'lucide-react';
+import { LeaderboardEntry, PlayerProfile } from '../types';
+import { PROMO_HINTS } from '../data/catalog';
+
+interface ProfileSidebarProps {
+  open: boolean;
+  onClose: () => void;
+  player: PlayerProfile | null;
+  lang: 'en' | 'hi';
+  onToggleLang: () => void;
+  leaderboard: LeaderboardEntry[];
+  onClaimCheckIn: () => Promise<void>;
+  onRedeemPromo: (code: string) => Promise<{ ok: boolean; message: string }>;
+  onRenamePlayer: (name: string) => Promise<void>;
+  onSwitchPlayerId: (newId: string) => Promise<void>;
+  onOpenAdmin: () => void;
+  cloudUserEmail?: string | null;
+  cloudSyncBusy?: boolean;
+  onGoogleSignIn?: () => Promise<void>;
+  onGoogleSignOut?: () => Promise<void>;
+}
+
+export const ProfileSidebar: React.FC<ProfileSidebarProps> = ({
+  open,
+  onClose,
+  player,
+  lang,
+  onToggleLang,
+  leaderboard,
+  onClaimCheckIn,
+  onRedeemPromo,
+  onRenamePlayer,
+  onSwitchPlayerId,
+  onOpenAdmin,
+  cloudUserEmail,
+  cloudSyncBusy,
+  onGoogleSignIn,
+  onGoogleSignOut,
+}) => {
+  const [copied, setCopied] = useState(false);
+  const [promoCode, setPromoCode] = useState('');
+  const [promoStatus, setPromoStatus] = useState<{ ok: boolean; message: string } | null>(null);
+  const [displayName, setDisplayName] = useState('');
+  const [switchId, setSwitchId] = useState('');
+
+  if (!open || !player) return null;
+
+  const today = new Date().toISOString().slice(0, 10);
+  const checkedInToday = player.completedDailyTasks['t1'] === today;
+
+  const handleCopyId = () => {
+    navigator.clipboard?.writeText(player.id).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handlePromoSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!promoCode.trim()) return;
+    const res = await onRedeemPromo(promoCode.trim());
+    setPromoStatus(res);
+    if (res.ok) setPromoCode('');
+  };
+
+  const handleNameSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!displayName.trim()) return;
+    await onRenamePlayer(displayName.trim());
+    setDisplayName('');
+  };
+
+  const handleSwitchId = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!switchId.trim()) return;
+    await onSwitchPlayerId(switchId.trim());
+    setSwitchId('');
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex">
+      <div onClick={onClose} className="fixed inset-0 bg-black/75 backdrop-blur-xs" />
+      <aside className="relative z-10 w-80 max-w-[88vw] bg-[#090e1a] border-r border-slate-800 h-full flex flex-col justify-between p-5 overflow-y-auto">
+        <div className="space-y-6">
+          <div className="flex items-center justify-between pb-4 border-b border-slate-800">
+            <div>
+              <h2 className="font-display font-bold text-lg text-white">FR Redee Account</h2>
+              <p className="text-xs text-slate-400">
+                {player.name} · {player.streak} {lang === 'hi' ? 'दिन स्ट्रीक' : 'day streak'}
+              </p>
+            </div>
+            <button
+              onClick={onClose}
+              aria-label="Close menu"
+              className="min-h-[40px] min-w-[40px] rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between py-2 border-b border-slate-800/80">
+            <span className="text-xs text-slate-300 flex items-center gap-2">
+              <Languages className="w-4 h-4 text-amber-400" />
+              {lang === 'hi' ? 'भाषा (Language)' : 'Language'}
+            </span>
+            <button
+              onClick={onToggleLang}
+              className="min-h-[36px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white cursor-pointer"
+            >
+              {lang === 'hi' ? 'हिन्दी -> English' : 'English -> हिन्दी'}
+            </button>
+          </div>
+
+          <div className="p-3 rounded-xl bg-slate-900/90 border border-slate-800 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-white flex items-center gap-1.5">
+                <Cloud className="w-4 h-4 text-sky-400" />
+                {lang === 'hi' ? 'परमानेंट क्लाउड सेव' : 'Permanent Cloud Save'}
+              </span>
+              {cloudUserEmail && (
+                <span className="text-[10px] font-semibold text-emerald-400">Synced</span>
+              )}
+            </div>
+            {cloudUserEmail ? (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-300 truncate">{cloudUserEmail}</span>
+                {onGoogleSignOut && (
+                  <button
+                    onClick={onGoogleSignOut}
+                    className="min-h-[30px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300 flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <LogOut className="w-3 h-3" />
+                    Sign Out
+                  </button>
+                )}
+              </div>
+            ) : (
+              <>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  {lang === 'hi'
+                    ? 'रिफ्रेश के बाद भी पूरा डेटा सेव रहता है। Google से लॉगिन करके दूसरे फोन में भी बैकअप पाएं।'
+                    : 'Auto-saved on refresh. Sign in with Google to back up coins & vouchers permanently across devices.'}
+                </p>
+                {onGoogleSignIn && (
+                  <button
+                    onClick={onGoogleSignIn}
+                    disabled={cloudSyncBusy}
+                    className="w-full min-h-[38px] px-3 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:opacity-60 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    {cloudSyncBusy
+                      ? 'Syncing...'
+                      : lang === 'hi'
+                      ? 'Google से डेटा सेव करें'
+                      : 'Sign in with Google'}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <div className="text-xs text-slate-400">
+              {lang === 'hi' ? 'ऑनलाइन प्लेयर ID (सिंक के लिए)' : 'Online Player ID'}
+            </div>
+            <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-900 border border-slate-800">
+              <code className="font-mono text-xs text-white truncate">{player.id}</code>
+              <button
+                onClick={handleCopyId}
+                className="min-h-[34px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-amber-300 flex items-center gap-1 shrink-0 cursor-pointer"
+              >
+                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                {copied ? 'Copied' : 'Copy'}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <button
+              onClick={onClaimCheckIn}
+              disabled={checkedInToday}
+              className="w-full min-h-[44px] px-4 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:bg-slate-800 disabled:text-slate-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              <CalendarCheck2 className="w-4 h-4" />
+              {checkedInToday
+                ? lang === 'hi'
+                  ? 'आज का चेक-इन पूरा हुआ'
+                  : 'Checked In Today'
+                : lang === 'hi'
+                ? 'डेली चेक-इन (+10 कॉइन)'
+                : 'Daily Check-In (+10 Coins)'}
+            </button>
+
+            <form onSubmit={handlePromoSubmit} className="space-y-2">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={promoCode}
+                  onChange={(e) => setPromoCode(e.target.value)}
+                  placeholder={lang === 'hi' ? 'प्रोमो कोड दर्ज करें...' : 'Enter promo code...'}
+                  className="flex-1 min-h-[42px] px-3 rounded-xl bg-slate-900 border border-slate-800 text-xs text-white uppercase font-mono focus:outline-none focus:border-amber-400"
+                />
+                <button
+                  type="submit"
+                  className="min-h-[42px] px-3.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-300 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <Gift className="w-3.5 h-3.5" />
+                  Apply
+                </button>
+              </div>
+              {promoStatus && (
+                <p className={`text-xs ${promoStatus.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {promoStatus.message}
+                </p>
+              )}
+              <div className="text-[11px] text-slate-500">
+                Codes: {PROMO_HINTS.map((p) => p.code).join(' · ')}
+              </div>
+            </form>
+          </div>
+
+          <div className="space-y-2.5 pt-2 border-t border-slate-800/80">
+            <form onSubmit={handleNameSave} className="flex gap-2">
+              <input
+                type="text"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+                placeholder={lang === 'hi' ? 'नया नाम...' : 'Update display name...'}
+                className="flex-1 min-h-[40px] px-3 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+              />
+              <button
+                type="submit"
+                className="min-h-[40px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white cursor-pointer"
+              >
+                Save
+              </button>
+            </form>
+
+            <form onSubmit={handleSwitchId} className="flex gap-2">
+              <input
+                type="text"
+                value={switchId}
+                onChange={(e) => setSwitchId(e.target.value)}
+                placeholder={lang === 'hi' ? 'दूसरा प्लेयर ID लोड करें...' : 'Load another Player ID...'}
+                className="flex-1 min-h-[40px] px-3 rounded-lg bg-slate-900 border border-slate-800 text-xs text-white font-mono uppercase focus:outline-none focus:border-amber-400"
+              />
+              <button
+                type="submit"
+                aria-label="Switch Player ID"
+                className="min-h-[40px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white flex items-center gap-1 cursor-pointer"
+              >
+                <ArrowRightLeft className="w-3.5 h-3.5" />
+                Load
+              </button>
+            </form>
+          </div>
+
+          <div className="space-y-2.5 pt-2 border-t border-slate-800/80">
+            <div className="flex items-center gap-2 text-xs font-bold text-slate-300">
+              <Trophy className="w-4 h-4 text-amber-400" />
+              {lang === 'hi' ? 'लाइव लीडरबोर्ड' : 'Live Top Players'}
+            </div>
+            <div className="space-y-1.5">
+              {leaderboard.slice(0, 5).map((entry, idx) => (
+                <div
+                  key={entry.id}
+                  className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs tabular-nums ${
+                    entry.id === player.id
+                      ? 'bg-amber-500/10 border border-amber-500/30 text-amber-200'
+                      : 'bg-slate-900/60 text-slate-300'
+                  }`}
+                >
+                  <span className="truncate">
+                    {idx + 1}. {entry.name}
+                  </span>
+                  <span className="font-mono font-bold text-amber-400 shrink-0">
+                    {entry.totalEarned}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-slate-800/80">
+            <button
+              onClick={() => {
+                onClose();
+                onOpenAdmin();
+              }}
+              className="w-full min-h-[44px] px-4 rounded-xl bg-slate-900 hover:bg-slate-800 border border-amber-500/30 text-amber-300 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              {lang === 'hi' ? 'एडमिन पैनल खोलें' : 'Open Admin Panel'}
+            </button>
+          </div>
+        </div>
+      </aside>
+    </div>
+  );
+};

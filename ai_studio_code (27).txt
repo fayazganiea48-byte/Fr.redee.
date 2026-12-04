@@ -1,0 +1,528 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { RotateCcw, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Bomb, Coins } from 'lucide-react';
+import { soundFX } from '../../utils/sound';
+import { MiniGameProps } from './LuckGames';
+
+/* ==================== 13. REFLEX STRIKE (REACTION TAP) ==================== */
+export const ReactionTapGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const [state, setState] = useState<'IDLE' | 'WAIT' | 'GO' | 'RESULT' | 'EARLY'>('IDLE');
+  const [ms, setMs] = useState<number | null>(null);
+  const startRef = useRef<number>(0);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const begin = () => {
+    soundFX.playTap();
+    setState('WAIT');
+    setMs(null);
+    const delay = 1400 + Math.random() * 2400;
+    timerRef.current = setTimeout(() => {
+      startRef.current = performance.now();
+      setState('GO');
+    }, delay);
+  };
+
+  const handleZoneClick = () => {
+    if (state === 'IDLE' || state === 'RESULT' || state === 'EARLY') {
+      begin();
+    } else if (state === 'WAIT') {
+      if (timerRef.current) clearTimeout(timerRef.current);
+      soundFX.playLose();
+      setState('EARLY');
+    } else if (state === 'GO') {
+      const reaction = Math.round(performance.now() - startRef.current);
+      setMs(reaction);
+      setState('RESULT');
+      const coins = reaction < 200 ? 12 : reaction < 260 ? 8 : reaction < 340 ? 4 : 1;
+      soundFX.playWin();
+      onFinish({
+        coinsEarned: coins,
+        score: Math.max(100, 800 - reaction),
+        won: reaction < 260,
+        summary: `${reaction}ms reflex · +${coins} Task Coins`,
+      });
+    }
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-4 py-2">
+      <button
+        onClick={handleZoneClick}
+        className={`w-full max-w-sm h-52 rounded-2xl border flex flex-col items-center justify-center gap-2 transition-colors cursor-pointer select-none ${
+          state === 'GO'
+            ? 'bg-emerald-500 border-emerald-300 text-slate-950'
+            : state === 'WAIT'
+            ? 'bg-rose-950/70 border-rose-500/60 text-rose-200'
+            : 'bg-slate-900 hover:bg-slate-800 border-slate-700 text-slate-100'
+        }`}
+      >
+        <span className="font-display font-extrabold text-xl">
+          {state === 'IDLE'
+            ? lang === 'hi'
+              ? 'टेस्ट शुरू करने के लिए टैप करें'
+              : 'Tap to Start Reflex Test'
+            : state === 'WAIT'
+            ? lang === 'hi'
+              ? 'हरे सिग्नल का इंतज़ार करें...'
+              : 'Hold... Wait for Emerald!'
+            : state === 'GO'
+            ? lang === 'hi'
+              ? 'अभी टैप करें!'
+              : 'TAP NOW!'
+            : state === 'EARLY'
+            ? lang === 'hi'
+              ? 'जल्दी टैप कर दिया! फिर प्रयास करें'
+              : 'Too Early! Tap to Retry'
+            : `${ms} ms`}
+        </span>
+        {state === 'RESULT' && (
+          <span className="text-xs font-semibold text-amber-400">
+            {lang === 'hi' ? 'फिर से खेलने के लिए टैप करें' : 'Tap box to play again'}
+          </span>
+        )}
+      </button>
+    </div>
+  );
+};
+
+/* ==================== 14. COIN POP BLITZ (WHACK A MOLE) ==================== */
+export const WhackMoleGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const [phase, setPhase] = useState<'READY' | 'PLAYING' | 'DONE'>('READY');
+  const [activeSlot, setActiveSlot] = useState<number | null>(null);
+  const [isBomb, setIsBomb] = useState(false);
+  const [score, setScore] = useState(0);
+  const [timeLeft, setTimeLeft] = useState(20);
+
+  useEffect(() => {
+    if (phase !== 'PLAYING') return;
+    if (timeLeft <= 0) {
+      setPhase('DONE');
+      setActiveSlot(null);
+      const coins = score < 3 ? 0 : Math.min(10, Math.floor(score / 3));
+      if (coins > 0) soundFX.playWin();
+      else soundFX.playLose();
+      onFinish({
+        coinsEarned: coins,
+        score: score * 20,
+        won: score >= 10,
+        summary: `Popped ${score} gold coins · +${coins} Coins`,
+      });
+      return;
+    }
+    const timer = setTimeout(() => setTimeLeft((t) => t - 1), 1000);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, timeLeft]);
+
+  useEffect(() => {
+    if (phase !== 'PLAYING') return;
+    const spawner = setInterval(() => {
+      setActiveSlot(Math.floor(Math.random() * 9));
+      setIsBomb(Math.random() < 0.3);
+    }, 580);
+    return () => clearInterval(spawner);
+  }, [phase]);
+
+  const start = () => {
+    soundFX.playTap();
+    setScore(0);
+    setTimeLeft(20);
+    setPhase('PLAYING');
+  };
+
+  const hitSlot = (idx: number) => {
+    if (phase !== 'PLAYING' || idx !== activeSlot) return;
+    setActiveSlot(null);
+    if (isBomb) {
+      soundFX.playLose();
+      setScore((s) => Math.max(0, s - 3));
+    } else {
+      soundFX.playCoin();
+      setScore((s) => s + 1);
+    }
+  };
+
+  if (phase === 'READY') {
+    return (
+      <div className="flex flex-col items-center gap-4 py-6 text-center">
+        <p className="text-sm text-slate-300 max-w-xs">
+          {lang === 'hi'
+            ? '20 सेकंड में गोल्डन कॉइन टैप करें और लाल बम (-3) से बचें।'
+            : 'Tap golden tokens fast in 20s. Avoid red bombs (-3 penalty)!'}
+        </p>
+        <button
+          onClick={start}
+          className="min-h-[48px] px-8 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer"
+        >
+          {lang === 'hi' ? 'खेल शुरू करें' : 'Start Blitz'}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-col items-center gap-4 py-1 max-w-xs mx-auto">
+      <div className="flex items-center justify-between w-full text-xs text-slate-300 tabular-nums">
+        <span>Time: <strong className="text-amber-400">{timeLeft}s</strong></span>
+        <span>Hits: <strong className="text-emerald-400">{score}</strong></span>
+      </div>
+
+      <div className="grid grid-cols-3 gap-2.5 w-64">
+        {Array.from({ length: 9 }).map((_, idx) => {
+          const active = phase === 'PLAYING' && activeSlot === idx;
+          return (
+            <button
+              key={idx}
+              onClick={() => hitSlot(idx)}
+              className={`aspect-square min-h-[72px] rounded-2xl border flex items-center justify-center transition-transform active:scale-95 cursor-pointer ${
+                active
+                  ? isBomb
+                    ? 'bg-rose-500/25 border-rose-400 text-rose-400'
+                    : 'bg-amber-500/25 border-amber-400 text-amber-300'
+                  : 'bg-slate-900 border-slate-800 text-slate-700'
+              }`}
+            >
+              {active ? isBomb ? <Bomb className="w-7 h-7" /> : <Coins className="w-7 h-7" /> : <span className="w-2 h-2 rounded-full bg-slate-800" />}
+            </button>
+          );
+        })}
+      </div>
+
+      {phase === 'DONE' && (
+        <button
+          onClick={start}
+          className="min-h-[44px] px-6 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 cursor-pointer"
+        >
+          <RotateCcw className="w-4 h-4" />
+          Play Again
+        </button>
+      )}
+    </div>
+  );
+};
+
+/* ==================== 15. CYBER SNAKE ==================== */
+export const SnakeClassicGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const GRID = 14;
+  const [phase, setPhase] = useState<'READY' | 'PLAYING' | 'OVER'>('READY');
+  const [snake, setSnake] = useState<Array<[number, number]>>([[7, 7], [7, 6]]);
+  const [food, setFood] = useState<[number, number]>([4, 4]);
+  const [score, setScore] = useState(0);
+  const dirRef = useRef<[number, number]>([0, 1]);
+  const snakeRef = useRef<Array<[number, number]>>([[7, 7], [7, 6]]);
+  const foodRef = useRef<[number, number]>([4, 4]);
+  const scoreRef = useRef<number>(0);
+
+  const spawnFood = (body: Array<[number, number]>): [number, number] => {
+    let pt: [number, number] = [0, 0];
+    do {
+      pt = [Math.floor(Math.random() * GRID), Math.floor(Math.random() * GRID)];
+    } while (body.some(([r, c]) => r === pt[0] && c === pt[1]));
+    return pt;
+  };
+
+  const start = () => {
+    soundFX.playTap();
+    const initial: Array<[number, number]> = [[7, 7], [7, 6]];
+    const nextFood = spawnFood(initial);
+    snakeRef.current = initial;
+    foodRef.current = nextFood;
+    scoreRef.current = 0;
+    dirRef.current = [0, 1];
+    setSnake(initial);
+    setFood(nextFood);
+    setScore(0);
+    setPhase('PLAYING');
+  };
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const [dr, dc] = dirRef.current;
+      if (e.key === 'ArrowUp' && dr !== 1) { e.preventDefault(); dirRef.current = [-1, 0]; }
+      if (e.key === 'ArrowDown' && dr !== -1) { e.preventDefault(); dirRef.current = [1, 0]; }
+      if (e.key === 'ArrowLeft' && dc !== 1) { e.preventDefault(); dirRef.current = [0, -1]; }
+      if (e.key === 'ArrowRight' && dc !== -1) { e.preventDefault(); dirRef.current = [0, 1]; }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  useEffect(() => {
+    if (phase !== 'PLAYING') return;
+    const tick = setInterval(() => {
+      const prev = snakeRef.current;
+      const [hr, hc] = prev[0];
+      const [dr, dc] = dirRef.current;
+      const nr = hr + dr;
+      const nc = hc + dc;
+      const hitWall = nr < 0 || nr >= GRID || nc < 0 || nc >= GRID;
+      const hitSelf = prev.some(([r, c]) => r === nr && c === nc);
+
+      if (hitWall || hitSelf) {
+        setPhase('OVER');
+        soundFX.playLose();
+        const finalScore = scoreRef.current;
+        const coins = finalScore < 2 ? 0 : Math.min(12, Math.floor(finalScore / 2));
+        onFinish({
+          coinsEarned: coins,
+          score: finalScore * 10,
+          won: finalScore >= 6,
+          summary: `Collected ${finalScore} orbs · +${coins} Coins`,
+        });
+        return;
+      }
+
+      const nextBody: Array<[number, number]> = [[nr, nc], ...prev];
+      const currentFood = foodRef.current;
+      if (nr === currentFood[0] && nc === currentFood[1]) {
+        soundFX.playCoin();
+        const nextScore = scoreRef.current + 1;
+        const nextFood = spawnFood(nextBody);
+        scoreRef.current = nextScore;
+        foodRef.current = nextFood;
+        snakeRef.current = nextBody;
+        setScore(nextScore);
+        setFood(nextFood);
+        setSnake(nextBody);
+      } else {
+        nextBody.pop();
+        snakeRef.current = nextBody;
+        setSnake(nextBody);
+      }
+    }, 125);
+    return () => clearInterval(tick);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase]);
+
+  const setDirection = (nr: number, nc: number) => {
+    const [dr, dc] = dirRef.current;
+    if (dr + nr === 0 && dc + nc === 0) return;
+    dirRef.current = [nr, nc];
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-3 py-1">
+      <div className="flex items-center justify-between w-64 text-xs text-slate-300 tabular-nums">
+        <span>Orbs: <strong className="text-emerald-400">{score}</strong></span>
+        <span className="text-slate-400">
+          Est. +{score < 2 ? 0 : Math.min(12, Math.floor(score / 2))} Coins
+        </span>
+      </div>
+
+      <div className="grid grid-cols-[repeat(14,minmax(0,1fr))] gap-0.5 p-2 rounded-2xl bg-slate-950 border border-slate-800 w-64 h-64">
+        {Array.from({ length: GRID * GRID }).map((_, idx) => {
+          const r = Math.floor(idx / GRID);
+          const c = idx % GRID;
+          const isHead = snake[0][0] === r && snake[0][1] === c;
+          const isBody = snake.some(([sr, sc]) => sr === r && sc === c);
+          const isFood = food[0] === r && food[1] === c;
+          return (
+            <div
+              key={idx}
+              className={`rounded-[2px] ${
+                isHead
+                  ? 'bg-emerald-300'
+                  : isBody
+                  ? 'bg-emerald-500/80'
+                  : isFood
+                  ? 'bg-amber-400'
+                  : 'bg-slate-900/60'
+              }`}
+            />
+          );
+        })}
+      </div>
+
+      {phase === 'PLAYING' ? (
+        <div className="flex items-center gap-2">
+          <button onClick={() => setDirection(0, -1)} aria-label="Left" className="min-h-[42px] min-w-[42px] rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center cursor-pointer"><ArrowLeft className="w-4 h-4" /></button>
+          <button onClick={() => setDirection(-1, 0)} aria-label="Up" className="min-h-[42px] min-w-[42px] rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center cursor-pointer"><ArrowUp className="w-4 h-4" /></button>
+          <button onClick={() => setDirection(1, 0)} aria-label="Down" className="min-h-[42px] min-w-[42px] rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center cursor-pointer"><ArrowDown className="w-4 h-4" /></button>
+          <button onClick={() => setDirection(0, 1)} aria-label="Right" className="min-h-[42px] min-w-[42px] rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center cursor-pointer"><ArrowRight className="w-4 h-4" /></button>
+        </div>
+      ) : (
+        <button
+          onClick={start}
+          className="min-h-[44px] px-7 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer"
+        >
+          {phase === 'READY' ? (lang === 'hi' ? 'स्नेक शुरू करें' : 'Start Snake') : lang === 'hi' ? 'फिर से खेलें' : 'Play Again'}
+        </button>
+      )}
+    </div>
+  );
+};
+
+/* ==================== 16. NEON BRICK SMASH ==================== */
+export const BrickBreakerGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [phase, setPhase] = useState<'READY' | 'PLAYING' | 'DONE'>('READY');
+  const [score, setScore] = useState(0);
+  const paddleXRef = useRef(120);
+
+  useEffect(() => {
+    if (phase !== 'PLAYING') return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const W = canvas.width;
+    const H = canvas.height;
+    const paddleW = 68;
+    const paddleH = 10;
+    let bx = W / 2;
+    let by = H - 40;
+    let dx = 3.1;
+    let dy = -3.3;
+    let localScore = 0;
+
+    const rows = 4;
+    const cols = 6;
+    const brickW = (W - 36) / cols;
+    const brickH = 14;
+    const bricks: Array<{ x: number; y: number; alive: boolean; color: string }> = [];
+    const palette = ['#f59e0b', '#38bdf8', '#10b981', '#a78bfa'];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        bricks.push({
+          x: 18 + c * brickW + 2,
+          y: 24 + r * (brickH + 6),
+          alive: true,
+          color: palette[r % palette.length],
+        });
+      }
+    }
+
+    let animId = 0;
+    let stopped = false;
+
+    const loop = () => {
+      if (stopped) return;
+      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = '#090d16';
+      ctx.fillRect(0, 0, W, H);
+
+      // Bricks
+      let aliveCount = 0;
+      for (const b of bricks) {
+        if (!b.alive) continue;
+        aliveCount++;
+        ctx.fillStyle = b.color;
+        ctx.fillRect(b.x, b.y, brickW - 4, brickH);
+        if (bx > b.x && bx < b.x + brickW - 4 && by > b.y && by < b.y + brickH) {
+          dy = -dy;
+          b.alive = false;
+          localScore += 1;
+          setScore(localScore);
+          soundFX.playCoin();
+        }
+      }
+
+      if (aliveCount === 0) {
+        stopped = true;
+        setPhase('DONE');
+        soundFX.playWin();
+        onFinish({
+          coinsEarned: 15,
+          score: localScore * 15,
+          won: true,
+          summary: 'Cleared all bricks! +15 Task Coins',
+        });
+        return;
+      }
+
+      // Paddle
+      const px = Math.max(0, Math.min(W - paddleW, paddleXRef.current - paddleW / 2));
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(px, H - 20, paddleW, paddleH);
+
+      // Ball
+      ctx.beginPath();
+      ctx.arc(bx, by, 6, 0, Math.PI * 2);
+      ctx.fillStyle = '#fbbf24';
+      ctx.fill();
+
+      bx += dx;
+      by += dy;
+
+      if (bx < 6 || bx > W - 6) dx = -dx;
+      if (by < 6) dy = -dy;
+
+      // Paddle collision
+      if (by >= H - 26 && by <= H - 14 && bx >= px && bx <= px + paddleW && dy > 0) {
+        const hitPos = (bx - (px + paddleW / 2)) / (paddleW / 2);
+        dx = hitPos * 3.8;
+        dy = -Math.abs(dy);
+        soundFX.playTap();
+      }
+
+      if (by > H + 8) {
+        stopped = true;
+        setPhase('DONE');
+        const coins = localScore < 3 ? 0 : Math.min(12, Math.floor(localScore / 3));
+        soundFX.playLose();
+        onFinish({
+          coinsEarned: coins,
+          score: localScore * 15,
+          won: localScore >= 14,
+          summary: `Smashed ${localScore} bricks · +${coins} Coins`,
+        });
+        return;
+      }
+
+      animId = requestAnimationFrame(loop);
+    };
+
+    animId = requestAnimationFrame(loop);
+    return () => {
+      stopped = true;
+      cancelAnimationFrame(animId);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase]);
+
+  const movePaddle = (clientX: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    paddleXRef.current = ((clientX - rect.left) / rect.width) * canvas.width;
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-3 py-1">
+      <div className="flex items-center justify-between w-full max-w-[300px] text-xs text-slate-300 tabular-nums">
+        <span>Bricks: <strong className="text-sky-400">{score}/24</strong></span>
+        <span className="text-slate-400">{lang === 'hi' ? 'पैडल स्लाइड करें' : 'Drag paddle'}</span>
+      </div>
+
+      <canvas
+        ref={canvasRef}
+        width={300}
+        height={260}
+        onMouseMove={(e) => movePaddle(e.clientX)}
+        onTouchMove={(e) => {
+          if (e.touches[0]) movePaddle(e.touches[0].clientX);
+        }}
+        className="rounded-2xl border border-slate-800 bg-slate-950 touch-none cursor-ew-resize"
+      />
+
+      {phase !== 'PLAYING' && (
+        <button
+          onClick={() => {
+            soundFX.playTap();
+            setScore(0);
+            setPhase('PLAYING');
+          }}
+          className="min-h-[44px] px-7 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer"
+        >
+          {phase === 'READY' ? (lang === 'hi' ? 'गेम शुरू करें' : 'Launch Ball') : lang === 'hi' ? 'फिर से खेलें' : 'Play Again'}
+        </button>
+      )}
+    </div>
+  );
+};

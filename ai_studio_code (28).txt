@@ -1,0 +1,187 @@
+{
+  "entities": {
+    "PlayerProfile": {
+      "title": "PlayerProfile",
+      "description": "Cloud-persisted player wallet, stats, daily tasks, and streak state.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "playerId": { "type": "string", "minLength": 4, "maxLength": 32, "pattern": "^[A-Z0-9-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "coins": { "type": "number" },
+        "totalEarned": { "type": "number" },
+        "streak": { "type": "number" },
+        "lastCheckInDate": { "type": "string", "maxLength": 20 },
+        "gamesPlayed": { "type": "number" },
+        "gamesWon": { "type": "number" },
+        "dailyGamesDate": { "type": "string", "maxLength": 20 },
+        "dailyGamesCount": { "type": "number" },
+        "dailyUniqueGames": { "type": "array" },
+        "dailyCoinsEarned": { "type": "number" },
+        "dailyAdsDate": { "type": "string", "maxLength": 20 },
+        "dailyAdsCount": { "type": "number" },
+        "completedDailyTasks": { "type": "object" },
+        "redeemedPromos": { "type": "array" },
+        "gameStats": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "playerId",
+        "name",
+        "coins",
+        "totalEarned",
+        "streak",
+        "lastCheckInDate",
+        "gamesPlayed",
+        "gamesWon",
+        "dailyGamesDate",
+        "dailyGamesCount",
+        "dailyUniqueGames",
+        "dailyCoinsEarned",
+        "dailyAdsDate",
+        "dailyAdsCount",
+        "completedDailyTasks",
+        "redeemedPromos",
+        "gameStats",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "RedeemRecord": {
+      "title": "RedeemRecord",
+      "description": "Voucher redemption request and issued digital code record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 40 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "playerId": { "type": "string", "minLength": 4, "maxLength": 32 },
+        "playerName": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "rewardId": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "rewardTitle": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "cost": { "type": "number" },
+        "voucherCode": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "accountInfo": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "status": { "type": "string", "enum": ["Pending Admin", "Verified & Issued"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "uid",
+        "playerId",
+        "playerName",
+        "rewardId",
+        "rewardTitle",
+        "cost",
+        "voucherCode",
+        "accountInfo",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivityEntry": {
+      "title": "ActivityEntry",
+      "description": "Ledger entry of coins earned or spent by a player.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["game", "task", "promo", "redeem", "ad", "admin"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "delta": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "type", "title", "delta", "createdAt"]
+    },
+    "AdMobConfig": {
+      "title": "AdMobConfig",
+      "description": "Global AdMob and AdSense publisher configuration controlled by admin.",
+      "type": "object",
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "provider": { "type": "string", "enum": ["ima_vast", "adsense_h5", "gpt_rewarded", "android_admob"] },
+        "appId": { "type": "string", "maxLength": 80 },
+        "rewardedUnitId": { "type": "string", "maxLength": 80 },
+        "adsenseClientId": { "type": "string", "maxLength": 60 },
+        "adsenseSlotId": { "type": "string", "maxLength": 40 },
+        "gptAdUnitPath": { "type": "string", "maxLength": 120 },
+        "vastTagUrl": { "type": "string", "maxLength": 600 },
+        "rewardCoins": { "type": "number" },
+        "dailyLimit": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "enabled",
+        "provider",
+        "appId",
+        "rewardedUnitId",
+        "adsenseClientId",
+        "adsenseSlotId",
+        "gptAdUnitPath",
+        "vastTagUrl",
+        "rewardCoins",
+        "dailyLimit",
+        "updatedAt"
+      ]
+    },
+    "PromoCode": {
+      "title": "PromoCode",
+      "description": "Admin-issued claimable promo codes.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 32, "pattern": "^[A-Z0-9-]+$" },
+        "coins": { "type": "number" },
+        "maxUses": { "type": "number" },
+        "usedByCount": { "type": "number" },
+        "note": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "coins", "maxUses", "usedByCount", "note", "createdAt", "updatedAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Registered administrator record.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/players/{uid}": {
+      "schema": { "$ref": "#/entities/PlayerProfile" },
+      "description": "Private cloud profile and wallet for each signed-in player."
+    },
+    "/players/{uid}/redeems/{redeemId}": {
+      "schema": { "$ref": "#/entities/RedeemRecord" },
+      "description": "Issued and pending redeem vouchers belonging to a player."
+    },
+    "/players/{uid}/activity/{activityId}": {
+      "schema": { "$ref": "#/entities/ActivityEntry" },
+      "description": "Coin transaction ledger for a player."
+    },
+    "/redeemRequests/{redeemId}": {
+      "schema": { "$ref": "#/entities/RedeemRecord" },
+      "description": "Admin fulfillment queue mirroring player redeem requests."
+    },
+    "/config/admob": {
+      "schema": { "$ref": "#/entities/AdMobConfig" },
+      "description": "Global AdMob and AdSense publisher configuration."
+    },
+    "/promoCodes/{codeId}": {
+      "schema": { "$ref": "#/entities/PromoCode" },
+      "description": "Admin-created claimable promo codes."
+    },
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Explicit admin UID allowlist."
+    }
+  }
+}

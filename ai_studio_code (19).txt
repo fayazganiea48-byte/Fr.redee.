@@ -1,0 +1,169 @@
+import React, { useState } from 'react';
+import { X, Volume2, VolumeX, CheckCircle2 } from 'lucide-react';
+import { GameMeta, GameStat } from '../types';
+import { soundFX } from '../utils/sound';
+import {
+  SpinWheelGame,
+  ScratchCardGame,
+  Dice7UpGame,
+  MineFieldGame,
+  GameResultPayload,
+} from './games/LuckGames';
+import {
+  MemoryFlipGame,
+  NumberGuessGame,
+  MathBlitzGame,
+  WordScrambleGame,
+} from './games/PuzzleGames';
+import {
+  TicTacToeGame,
+  RpsDuelGame,
+  ColorMatchGame,
+  Mini2048Game,
+} from './games/StrategyGames';
+import {
+  ReactionTapGame,
+  WhackMoleGame,
+  SnakeClassicGame,
+  BrickBreakerGame,
+} from './games/ArcadeGames';
+
+interface GameArenaModalProps {
+  game: GameMeta | null;
+  lang: 'en' | 'hi';
+  playerCoins: number;
+  gameStat?: GameStat;
+  onClose: () => void;
+  onRecordReward: (
+    gameId: string,
+    result: GameResultPayload
+  ) => Promise<{ netDelta?: number; dailyCapReached?: boolean } | void>;
+}
+
+export const GameArenaModal: React.FC<GameArenaModalProps> = ({
+  game,
+  lang,
+  playerCoins,
+  gameStat,
+  onClose,
+  onRecordReward,
+}) => {
+  const [muted, setMuted] = useState(soundFX.muted);
+  const [lastBanner, setLastBanner] = useState<string | null>(null);
+
+  if (!game) return null;
+
+  const toggleMute = () => {
+    soundFX.muted = !muted;
+    setMuted(soundFX.muted);
+  };
+
+  const handleFinish = async (res: GameResultPayload) => {
+    setLastBanner(res.summary);
+    const out = await onRecordReward(game.id, res);
+    if (out?.dailyCapReached && (out.netDelta ?? 0) === 0 && res.coinsEarned > 0) {
+      setLastBanner(
+        lang === 'hi'
+          ? 'आज की 60 गेम कॉइन सीमा पूरी हो गई! कल फिर कमाएं या डेली टास्क/ऐड देखें।'
+          : 'Daily 60 game-coin cap reached! Complete Tasks or Watch Ads for more.'
+      );
+    }
+  };
+
+  const renderGame = () => {
+    const props = { lang, playerCoins, onFinish: handleFinish };
+    switch (game.id) {
+      case 'spin-wheel':
+        return <SpinWheelGame {...props} />;
+      case 'scratch-card':
+        return <ScratchCardGame {...props} />;
+      case 'dice-7up':
+        return <Dice7UpGame {...props} />;
+      case 'mine-field':
+        return <MineFieldGame {...props} />;
+      case 'memory-flip':
+        return <MemoryFlipGame {...props} />;
+      case 'number-guess':
+        return <NumberGuessGame {...props} />;
+      case 'math-blitz':
+        return <MathBlitzGame {...props} />;
+      case 'word-scramble':
+        return <WordScrambleGame {...props} />;
+      case 'tic-tac-toe':
+        return <TicTacToeGame {...props} />;
+      case 'rps-duel':
+        return <RpsDuelGame {...props} />;
+      case 'color-match':
+        return <ColorMatchGame {...props} />;
+      case 'mini-2048':
+        return <Mini2048Game {...props} />;
+      case 'reaction-tap':
+        return <ReactionTapGame {...props} />;
+      case 'whack-mole':
+        return <WhackMoleGame {...props} />;
+      case 'snake-classic':
+        return <SnakeClassicGame {...props} />;
+      case 'brick-breaker':
+        return <BrickBreakerGame {...props} />;
+      default:
+        return null;
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/80 backdrop-blur-sm">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={game.title}
+        className="w-full max-w-lg rounded-2xl bg-[#0e1526] border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]"
+      >
+        <div className="flex items-center justify-between gap-3 px-5 py-4 border-b border-slate-800">
+          <div className="min-w-0">
+            <h2 className="font-display font-bold text-base sm:text-lg text-white truncate">
+              {lang === 'hi' ? game.titleHi : game.title}
+            </h2>
+            <p className="text-xs text-slate-400 truncate tabular-nums">
+              {game.category} · Up to +{game.maxReward} Coins · Balance: {playerCoins}
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={toggleMute}
+              aria-label={muted ? 'Unmute sound' : 'Mute sound'}
+              className="min-h-[40px] min-w-[40px] rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300 cursor-pointer"
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
+            <button
+              onClick={onClose}
+              aria-label="Close game"
+              className="min-h-[40px] min-w-[40px] rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {lastBanner && (
+          <div className="px-5 py-2.5 bg-emerald-500/10 border-b border-emerald-500/20 flex items-center gap-2 text-xs text-emerald-300 font-medium">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span className="truncate">{lastBanner}</span>
+          </div>
+        )}
+
+        <div className="p-5 overflow-y-auto flex-1">{renderGame()}</div>
+
+        <div className="px-5 py-3 border-t border-slate-800/80 bg-slate-950/50 flex items-center justify-between text-xs text-slate-400 tabular-nums">
+          <span>
+            {lang === 'hi' ? 'कुल खेले:' : 'Plays:'} {gameStat?.plays ?? 0} ·{' '}
+            {lang === 'hi' ? 'जीत:' : 'Wins:'} {gameStat?.wins ?? 0}
+          </span>
+          <span>
+            {lang === 'hi' ? 'कॉइन जीते:' : 'Earned:'} +{gameStat?.coinsWon ?? 0}
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};

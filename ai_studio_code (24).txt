@@ -1,0 +1,610 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { RotateCcw, Sparkles, Bomb, Gem, Coins } from 'lucide-react';
+import { soundFX } from '../../utils/sound';
+
+export interface GameResultPayload {
+  coinsEarned: number;
+  score: number;
+  won: boolean;
+  coinBet?: number;
+  summary: string;
+}
+
+export interface MiniGameProps {
+  lang: 'en' | 'hi';
+  playerCoins: number;
+  onFinish: (result: GameResultPayload) => void;
+}
+
+/* ==================== 1. LUCKY SPIN WHEEL ==================== */
+const WHEEL_SEGMENTS = [
+  { label: '2', value: 2, color: '#1e293b', text: '#f8fafc' },
+  { label: '5', value: 5, color: '#b45309', text: '#fef3c7' },
+  { label: '0', value: 0, color: '#0f172a', text: '#94a3b8' },
+  { label: '12', value: 12, color: '#d97706', text: '#ffffff' },
+  { label: '3', value: 3, color: '#1e293b', text: '#f8fafc' },
+  { label: '1', value: 1, color: '#0f172a', text: '#cbd5e1' },
+  { label: '8', value: 8, color: '#047857', text: '#ecfdf5' },
+  { label: '2', value: 2, color: '#1e293b', text: '#f8fafc' },
+];
+
+export const SpinWheelGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const [rotation, setRotation] = useState(0);
+  const [spinning, setSpinning] = useState(false);
+  const [result, setResult] = useState<number | null>(null);
+
+  const handleSpin = () => {
+    if (spinning) return;
+    soundFX.playTap();
+    setResult(null);
+    setSpinning(true);
+
+    const segCount = WHEEL_SEGMENTS.length;
+    const chosenIdx = Math.floor(Math.random() * segCount);
+    const segAngle = 360 / segCount;
+    // Pointer is at top (0 deg). Center of chosenIdx is chosenIdx * segAngle + segAngle/2
+    const targetOffset = 360 - (chosenIdx * segAngle + segAngle / 2);
+    const extraSpins = 360 * 5;
+    const nextRotation = rotation - (rotation % 360) + extraSpins + targetOffset;
+
+    setRotation(nextRotation);
+
+    setTimeout(() => {
+      const wonCoins = WHEEL_SEGMENTS[chosenIdx].value;
+      setSpinning(false);
+      setResult(wonCoins);
+      soundFX.playWin();
+      onFinish({
+        coinsEarned: wonCoins,
+        score: wonCoins,
+        won: wonCoins >= 5,
+        summary: wonCoins === 0
+          ? lang === 'hi'
+            ? '0 कॉइन! अगली बार कोशिश करें'
+            : '0 Coins — Better luck next spin!'
+          : lang === 'hi'
+          ? `व्हील पर ${wonCoins} कॉइन मिले!`
+          : `Landed on +${wonCoins} Task Coins!`,
+      });
+    }, 3450);
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-6 py-2">
+      <div className="relative w-64 h-64 sm:w-72 sm:h-72 flex items-center justify-center">
+        {/* Top pointer */}
+        <div className="absolute -top-3 left-1/2 -translate-x-1/2 z-20 w-0 h-0 border-l-[12px] border-l-transparent border-r-[12px] border-r-transparent border-t-[20px] border-t-amber-400 drop-shadow" />
+        <div
+          className="w-full h-full rounded-full border-4 border-slate-700 overflow-hidden shadow-2xl spin-wheel-transition"
+          style={{ transform: `rotate(${rotation}deg)` }}
+        >
+          <svg viewBox="0 0 200 200" className="w-full h-full">
+            {WHEEL_SEGMENTS.map((seg, i) => {
+              const angle = 360 / WHEEL_SEGMENTS.length;
+              const startAngle = (i * angle - 90) * (Math.PI / 180);
+              const endAngle = ((i + 1) * angle - 90) * (Math.PI / 180);
+              const x1 = 100 + 100 * Math.cos(startAngle);
+              const y1 = 100 + 100 * Math.sin(startAngle);
+              const x2 = 100 + 100 * Math.cos(endAngle);
+              const y2 = 100 + 100 * Math.sin(endAngle);
+              const midAngle = ((i + 0.5) * angle - 90) * (Math.PI / 180);
+              const tx = 100 + 66 * Math.cos(midAngle);
+              const ty = 100 + 66 * Math.sin(midAngle);
+              const textRot = (i + 0.5) * angle;
+
+              return (
+                <g key={i}>
+                  <path
+                    d={`M 100 100 L ${x1} ${y1} A 100 100 0 0 1 ${x2} ${y2} Z`}
+                    fill={seg.color}
+                    stroke="#334155"
+                    strokeWidth="1"
+                  />
+                  <text
+                    x={tx}
+                    y={ty}
+                    fill={seg.text}
+                    fontSize="13"
+                    fontWeight="700"
+                    textAnchor="middle"
+                    dominantBaseline="middle"
+                    transform={`rotate(${textRot}, ${tx}, ${ty})`}
+                  >
+                    +{seg.label}
+                  </text>
+                </g>
+              );
+            })}
+            <circle cx="100" cy="100" r="18" fill="#0f172a" stroke="#f59e0b" strokeWidth="3" />
+          </svg>
+        </div>
+      </div>
+
+      {result !== null && (
+        <div className="text-center">
+          <p className="text-lg font-bold text-amber-400 tabular-nums">
+            +{result} {lang === 'hi' ? 'टास्क कॉइन जीते!' : 'Task Coins Won'}
+          </p>
+        </div>
+      )}
+
+      <button
+        onClick={handleSpin}
+        disabled={spinning}
+        className="min-h-[48px] px-8 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-sm transition-colors cursor-pointer whitespace-nowrap"
+      >
+        {spinning
+          ? lang === 'hi'
+            ? 'घूम रहा है...'
+            : 'Spinning...'
+          : result !== null
+          ? lang === 'hi'
+            ? 'फिर से घुमाएं'
+            : 'Spin Again'
+          : lang === 'hi'
+          ? 'व्हील घुमाएं'
+          : 'Spin the Wheel'}
+      </button>
+    </div>
+  );
+};
+
+/* ==================== 2. SCRATCH & WIN ==================== */
+const SCRATCH_SYMBOLS = ['777', 'GOLD', 'STAR', 'GEM', 'ACE', 'CROWN'];
+
+export const ScratchCardGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [cards, setCards] = useState<string[]>([]);
+  const [prize, setPrize] = useState<number>(0);
+  const [revealed, setRevealed] = useState(false);
+  const isDrawingRef = useRef(false);
+
+  const setupCard = () => {
+    const winRoll = Math.random();
+    let chosen: string[];
+    let reward = 0;
+    if (winRoll > 0.78) {
+      const sym = SCRATCH_SYMBOLS[Math.floor(Math.random() * 3)];
+      chosen = [sym, sym, sym];
+      reward = sym === '777' ? 12 : sym === 'GOLD' ? 9 : 7;
+    } else if (winRoll > 0.42) {
+      const sym = SCRATCH_SYMBOLS[Math.floor(Math.random() * SCRATCH_SYMBOLS.length)];
+      const other = SCRATCH_SYMBOLS.find((s) => s !== sym) || 'STAR';
+      chosen = [sym, other, sym];
+      reward = 4;
+    } else {
+      chosen = [SCRATCH_SYMBOLS[0], SCRATCH_SYMBOLS[2], SCRATCH_SYMBOLS[4]];
+      reward = 0;
+    }
+    setCards(chosen);
+    setPrize(reward);
+    setRevealed(false);
+
+    requestAnimationFrame(() => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      ctx.globalCompositeOperation = 'source-over';
+      const grad = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+      grad.addColorStop(0, '#475569');
+      grad.addColorStop(0.5, '#94a3b8');
+      grad.addColorStop(1, '#334155');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#0f172a';
+      ctx.font = '600 14px "Plus Jakarta Sans", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(lang === 'hi' ? 'यहाँ स्क्रैच करें' : 'SCRATCH HERE TO REVEAL', canvas.width / 2, canvas.height / 2 + 5);
+    });
+  };
+
+  useEffect(() => {
+    setupCard();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const scratchAt = (clientX: number, clientY: number) => {
+    if (revealed) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = ((clientX - rect.left) / rect.width) * canvas.width;
+    const y = ((clientY - rect.top) / rect.height) * canvas.height;
+
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.beginPath();
+    ctx.arc(x, y, 22, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Check cleared ratio
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let cleared = 0;
+    for (let i = 3; i < imgData.length; i += 16) {
+      if (imgData[i] < 40) cleared++;
+    }
+    const ratio = cleared / (imgData.length / 16);
+    if (ratio > 0.44 && !revealed) {
+      finishReveal();
+    }
+  };
+
+  const finishReveal = () => {
+    if (revealed) return;
+    setRevealed(true);
+    const canvas = canvasRef.current;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    soundFX.playWin();
+    onFinish({
+      coinsEarned: prize,
+      score: prize,
+      won: prize >= 7,
+      summary: prize === 0
+        ? lang === 'hi'
+          ? 'कोई मैच नहीं! 0 कॉइन'
+          : 'No match! 0 Coins'
+        : lang === 'hi'
+        ? `स्क्रैच कार्ड से ${prize} कॉइन मिले!`
+        : `Revealed +${prize} Task Coins!`,
+    });
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-5 py-2">
+      <p className="text-xs text-slate-400 text-center">
+        {lang === 'hi' ? 'फॉयल को उंगली या माउस से स्क्रैच करें' : 'Drag across the foil card to uncover your reward'}
+      </p>
+      <div className="relative w-full max-w-sm h-40 rounded-2xl border border-slate-700 bg-slate-900 overflow-hidden select-none">
+        <div className="absolute inset-0 flex flex-col items-center justify-center p-4 gap-3">
+          <div className="grid grid-cols-3 gap-3 w-full">
+            {cards.map((sym, idx) => (
+              <div
+                key={idx}
+                className="h-16 rounded-xl bg-slate-800 border border-amber-500/30 flex items-center justify-center font-display font-bold text-amber-300 text-sm tracking-wide"
+              >
+                {sym}
+              </div>
+            ))}
+          </div>
+          <div className="text-sm font-bold text-emerald-400 tabular-nums">
+            +{prize} Task Coins
+          </div>
+        </div>
+
+        <canvas
+          ref={canvasRef}
+          width={360}
+          height={160}
+          onMouseDown={(e) => {
+            isDrawingRef.current = true;
+            scratchAt(e.clientX, e.clientY);
+          }}
+          onMouseMove={(e) => {
+            if (isDrawingRef.current) scratchAt(e.clientX, e.clientY);
+          }}
+          onMouseUp={() => {
+            isDrawingRef.current = false;
+          }}
+          onMouseLeave={() => {
+            isDrawingRef.current = false;
+          }}
+          onTouchStart={(e) => {
+            isDrawingRef.current = true;
+            if (e.touches[0]) scratchAt(e.touches[0].clientX, e.touches[0].clientY);
+          }}
+          onTouchMove={(e) => {
+            if (isDrawingRef.current && e.touches[0]) {
+              scratchAt(e.touches[0].clientX, e.touches[0].clientY);
+            }
+          }}
+          onTouchEnd={() => {
+            isDrawingRef.current = false;
+          }}
+          className="absolute inset-0 w-full h-full cursor-crosshair touch-none"
+        />
+      </div>
+
+      <div className="flex items-center gap-3">
+        {!revealed && (
+          <button
+            onClick={finishReveal}
+            className="min-h-[44px] px-5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-semibold transition-colors cursor-pointer"
+          >
+            {lang === 'hi' ? 'तुरंत खोलें' : 'Quick Reveal'}
+          </button>
+        )}
+        {revealed && (
+          <button
+            onClick={() => {
+              soundFX.playTap();
+              setupCard();
+            }}
+            className="min-h-[44px] px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 transition-colors cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4" />
+            {lang === 'hi' ? 'नया कार्ड' : 'New Scratch Card'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/* ==================== 3. LUCKY 7 DICE ==================== */
+const DICE_PIPS: Record<number, number[]> = {
+  1: [4],
+  2: [0, 8],
+  3: [0, 4, 8],
+  4: [0, 2, 6, 8],
+  5: [0, 2, 4, 6, 8],
+  6: [0, 2, 3, 5, 6, 8],
+};
+
+const DieFace: React.FC<{ value: number; rolling: boolean }> = ({ value, rolling }) => (
+  <div
+    className={`w-20 h-20 rounded-2xl bg-slate-100 text-slate-900 p-3 grid grid-cols-3 grid-rows-3 gap-1 shadow-lg transition-transform duration-200 ${
+      rolling ? 'scale-95 rotate-12' : 'scale-100 rotate-0'
+    }`}
+  >
+    {Array.from({ length: 9 }).map((_, idx) => (
+      <div key={idx} className="flex items-center justify-center">
+        {DICE_PIPS[value]?.includes(idx) && <span className="w-3 h-3 rounded-full bg-slate-900" />}
+      </div>
+    ))}
+  </div>
+);
+
+export const Dice7UpGame: React.FC<MiniGameProps> = ({ lang, playerCoins, onFinish }) => {
+  const [bet, setBet] = useState(10);
+  const [choice, setChoice] = useState<'under' | 'seven' | 'over'>('over');
+  const [dice, setDice] = useState<[number, number]>([3, 4]);
+  const [rolling, setRolling] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
+
+  const rollDice = () => {
+    if (rolling) return;
+    if (playerCoins < bet) {
+      setFeedback(lang === 'hi' ? 'पर्याप्त कॉइन नहीं हैं।' : 'Not enough coins for this bet.');
+      return;
+    }
+    soundFX.playTap();
+    setRolling(true);
+    setFeedback(null);
+
+    let ticks = 0;
+    const interval = setInterval(() => {
+      setDice([Math.ceil(Math.random() * 6), Math.ceil(Math.random() * 6)]);
+      ticks++;
+      if (ticks >= 8) {
+        clearInterval(interval);
+        const d1 = Math.ceil(Math.random() * 6);
+        const d2 = Math.ceil(Math.random() * 6);
+        const sum = d1 + d2;
+        setDice([d1, d2]);
+        setRolling(false);
+
+        const won =
+          (choice === 'under' && sum < 7) ||
+          (choice === 'seven' && sum === 7) ||
+          (choice === 'over' && sum > 7);
+
+        const multiplier = choice === 'seven' ? 3 : 1.8;
+        const coinsEarned = won ? Math.floor(bet * multiplier) : 0;
+
+        if (won) {
+          soundFX.playWin();
+          setFeedback(lang === 'hi' ? `योग ${sum}! +${coinsEarned} कॉइन जीते` : `Rolled ${sum}! Won +${coinsEarned} Coins`);
+        } else {
+          soundFX.playLose();
+          setFeedback(lang === 'hi' ? `योग ${sum} आया, अगली बार प्रयास करें` : `Rolled ${sum}. Better luck next roll!`);
+        }
+
+        onFinish({
+          coinsEarned,
+          score: sum,
+          won,
+          coinBet: bet,
+          summary: `Dice sum ${sum} (${won ? `Won ${coinsEarned}` : `Lost ${bet}`})`,
+        });
+      }
+    }, 80);
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-5 py-2">
+      <div className="flex items-center gap-5">
+        <DieFace value={dice[0]} rolling={rolling} />
+        <DieFace value={dice[1]} rolling={rolling} />
+      </div>
+
+      <div className="text-sm text-slate-300 tabular-nums">
+        {lang === 'hi' ? 'कुल योग:' : 'Current Sum:'} <strong className="text-white">{dice[0] + dice[1]}</strong>
+      </div>
+
+      <div className="grid grid-cols-3 gap-2 w-full max-w-sm">
+        {[
+          { key: 'under' as const, label: 'Under 7', sub: '1.8x Payout' },
+          { key: 'seven' as const, label: 'Lucky 7', sub: '3x Payout' },
+          { key: 'over' as const, label: 'Over 7', sub: '1.8x Payout' },
+        ].map((opt) => (
+          <button
+            key={opt.key}
+            onClick={() => setChoice(opt.key)}
+            className={`min-h-[48px] p-2.5 rounded-xl border text-center transition-colors cursor-pointer ${
+              choice === opt.key
+                ? 'bg-amber-500/15 border-amber-400 text-amber-300'
+                : 'bg-slate-800/70 border-slate-700 text-slate-300 hover:border-slate-500'
+            }`}
+          >
+            <div className="text-xs font-bold">{opt.label}</div>
+            <div className="text-[11px] text-slate-400">{opt.sub}</div>
+          </button>
+        ))}
+      </div>
+
+      <div className="flex items-center gap-2">
+        <span className="text-xs text-slate-400">{lang === 'hi' ? 'बेट:' : 'Wager:'}</span>
+        {[5, 10, 15].map((amt) => (
+          <button
+            key={amt}
+            onClick={() => setBet(amt)}
+            className={`min-h-[40px] px-3.5 rounded-lg text-xs font-bold tabular-nums cursor-pointer transition-colors ${
+              bet === amt ? 'bg-amber-500 text-slate-950' : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+            }`}
+          >
+            {amt}
+          </button>
+        ))}
+      </div>
+
+      {feedback && <p className="text-sm font-semibold text-amber-300 text-center">{feedback}</p>}
+
+      <button
+        onClick={rollDice}
+        disabled={rolling}
+        className="min-h-[48px] px-8 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-bold text-sm cursor-pointer transition-colors"
+      >
+        {rolling ? (lang === 'hi' ? 'पासा घूम रहा है...' : 'Rolling...') : lang === 'hi' ? 'पासा फेंकें' : 'Roll Dice'}
+      </button>
+    </div>
+  );
+};
+
+/* ==================== 4. TREASURE MINES (5x5) ==================== */
+export const MineFieldGame: React.FC<MiniGameProps> = ({ lang, onFinish }) => {
+  const GRID_SIZE = 25;
+  const MINE_COUNT = 7;
+
+  const createBoard = () => {
+    const mines = new Set<number>();
+    while (mines.size < MINE_COUNT) {
+      mines.add(Math.floor(Math.random() * GRID_SIZE));
+    }
+    return mines;
+  };
+
+  const [mines, setMines] = useState<Set<number>>(() => createBoard());
+  const [revealed, setRevealed] = useState<number[]>([]);
+  const [status, setStatus] = useState<'PLAYING' | 'BOOM' | 'CASHED'>('PLAYING');
+
+  const currentReward = Math.min(15, revealed.length * 2);
+
+  const handleTileClick = (idx: number) => {
+    if (status !== 'PLAYING' || revealed.includes(idx)) return;
+    if (mines.has(idx)) {
+      soundFX.playLose();
+      setRevealed([...revealed, idx]);
+      setStatus('BOOM');
+      onFinish({
+        coinsEarned: 0,
+        score: revealed.length,
+        won: false,
+        summary: lang === 'hi' ? 'माइन पर क्लिक! 0 कॉइन मिले' : 'Hit a mine! 0 Coins earned',
+      });
+    } else {
+      soundFX.playCoin();
+      const next = [...revealed, idx];
+      setRevealed(next);
+      if (next.length >= GRID_SIZE - MINE_COUNT) {
+        setStatus('CASHED');
+        soundFX.playWin();
+        onFinish({
+          coinsEarned: 15,
+          score: next.length,
+          won: true,
+          summary: lang === 'hi' ? 'सभी सुरक्षित रत्न मिले! +15 कॉइन' : 'Cleared all gems! +15 Task Coins',
+        });
+      }
+    }
+  };
+
+  const handleCashOut = () => {
+    if (status !== 'PLAYING' || revealed.length === 0) return;
+    setStatus('CASHED');
+    soundFX.playWin();
+    const earned = Math.min(15, currentReward);
+    onFinish({
+      coinsEarned: earned,
+      score: revealed.length,
+      won: revealed.length >= 3,
+      summary: lang === 'hi' ? `${revealed.length} रत्न कैश-आउट किए (+${earned} कॉइन)` : `Cashed out ${revealed.length} gems (+${earned} Coins)`,
+    });
+  };
+
+  const reset = () => {
+    soundFX.playTap();
+    setMines(createBoard());
+    setRevealed([]);
+    setStatus('PLAYING');
+  };
+
+  return (
+    <div className="flex flex-col items-center gap-4 py-1">
+      <div className="flex items-center justify-between w-full max-w-xs text-xs text-slate-300 tabular-nums">
+        <span>
+          {lang === 'hi' ? 'सुरक्षित रत्न:' : 'Gems:'} <strong className="text-emerald-400">{revealed.length}</strong>
+        </span>
+        <span>
+          {lang === 'hi' ? 'वर्तमान रिवॉर्ड:' : 'Pot:'} <strong className="text-amber-400">+{currentReward}</strong>
+        </span>
+      </div>
+
+      <div className="grid grid-cols-5 gap-2 w-full max-w-xs">
+        {Array.from({ length: GRID_SIZE }).map((_, idx) => {
+          const isOpen = revealed.includes(idx);
+          const isMine = mines.has(idx);
+          const showMine = (status !== 'PLAYING' && isMine) || (isOpen && isMine);
+
+          return (
+            <button
+              key={idx}
+              onClick={() => handleTileClick(idx)}
+              disabled={status !== 'PLAYING' || isOpen}
+              className={`aspect-square min-h-[46px] rounded-xl border flex items-center justify-center transition-transform active:scale-95 cursor-pointer ${
+                showMine
+                  ? 'bg-rose-500/20 border-rose-500 text-rose-400'
+                  : isOpen
+                  ? 'bg-emerald-500/20 border-emerald-500/50 text-emerald-300'
+                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-500'
+              }`}
+            >
+              {showMine ? (
+                <Bomb className="w-5 h-5" />
+              ) : isOpen ? (
+                <Gem className="w-5 h-5" />
+              ) : (
+                <Sparkles className="w-3.5 h-3.5 opacity-30" />
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="flex items-center gap-3 pt-1">
+        {status === 'PLAYING' ? (
+          <button
+            onClick={handleCashOut}
+            disabled={revealed.length === 0}
+            className="min-h-[44px] px-6 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-slate-950 font-bold text-sm flex items-center gap-2 cursor-pointer"
+          >
+            <Coins className="w-4 h-4" />
+            {lang === 'hi' ? `कैश आउट (+${currentReward})` : `Cash Out (+${currentReward})`}
+          </button>
+        ) : (
+          <button
+            onClick={reset}
+            className="min-h-[44px] px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 cursor-pointer"
+          >
+            <RotateCcw className="w-4 h-4" />
+            {lang === 'hi' ? 'फिर से खेलें' : 'Play Again'}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+};

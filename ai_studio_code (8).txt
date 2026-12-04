@@ -1,0 +1,12 @@
+{
+  "projectId": "burnished-glass-blcf1",
+  "appId": "1:485915314869:web:5da589e06d58084ac84cfc",
+  "apiKey": "AIzaSyDItihs6BY-rKyuIh36FPb5EG1lln-Xbwg",
+  "authDomain": "burnished-glass-blcf1.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-frredee-0182a522-abcc-4374-a6c0-006b8f9f686d",
+  "storageBucket": "burnished-glass-blcf1.firebasestorage.app",
+  "messagingSenderId": "485915314869",
+  "measurementId": "",
+  "oAuthClientId": "485915314869-lrvksk008cipv1964mu3vgh05q5283ku.apps.googleusercontent.com",
+  "recaptchaSiteKey": ""
+}

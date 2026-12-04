@@ -1,0 +1,492 @@
+import { initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  signInWithPopup,
+  signOut,
+  User,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocs,
+  getFirestore,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  Timestamp,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import firebaseConfig from '../firebase-applet-config.json';
+import type {
+  ActivityEntry,
+  AdMobConfig,
+  AdminRedeemRequestItem,
+  CustomPromoEntry,
+  PlayerProfile,
+  RedeemRecord,
+} from './types';
+
+const app = initializeApp(firebaseConfig);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(app);
+export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+export enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
+  }
+}
+void testConnection();
+
+export async function signInWithGoogle(): Promise<User> {
+  const cred = await signInWithPopup(auth, googleProvider);
+  return cred.user;
+}
+
+export async function signOutGoogle(): Promise<void> {
+  await signOut(auth);
+}
+
+function toIsoString(val: unknown): string {
+  if (val instanceof Timestamp) return val.toDate().toISOString();
+  if (typeof val === 'string' && val) return val;
+  return new Date().toISOString();
+}
+
+function sanitizeIdForFirestore(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || 'id';
+}
+
+export async function loadCloudPlayer(uid: string): Promise<PlayerProfile | null> {
+  const playerPath = `players/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'players', uid));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+
+    const redeemsSnap = await getDocs(
+      query(collection(db, 'players', uid, 'redeems'), orderBy('createdAt', 'desc'))
+    );
+    const redeemHistory: RedeemRecord[] = redeemsSnap.docs.map((r) => {
+      const rd = r.data();
+      return {
+        id: String(rd.id || r.id),
+        rewardId: String(rd.rewardId || ''),
+        rewardTitle: String(rd.rewardTitle || ''),
+        cost: Number(rd.cost || 0),
+        voucherCode: String(rd.voucherCode || ''),
+        accountInfo: String(rd.accountInfo || ''),
+        status: rd.status === 'Verified & Issued' ? 'Verified & Issued' : 'Pending Admin',
+        createdAt: toIsoString(rd.createdAt),
+      };
+    });
+
+    const actSnap = await getDocs(
+      query(collection(db, 'players', uid, 'activity'), orderBy('createdAt', 'desc'))
+    );
+    const activity: ActivityEntry[] = actSnap.docs.slice(0, 40).map((a) => {
+      const ad = a.data();
+      return {
+        id: String(ad.id || a.id),
+        type: (ad.type as ActivityEntry['type']) || 'game',
+        title: String(ad.title || ''),
+        delta: Number(ad.delta || 0),
+        timestamp: toIsoString(ad.createdAt),
+      };
+    });
+
+    const today = new Date().toISOString().slice(0, 10);
+    return {
+      id: String(d.playerId || `FR-${uid.slice(0, 8).toUpperCase()}`),
+      name: String(d.name || 'FR Redee Player'),
+      coins: Math.max(0, Math.floor(Number(d.coins ?? 0))),
+      totalEarned: Math.max(0, Math.floor(Number(d.totalEarned ?? 0))),
+      streak: Math.max(1, Math.floor(Number(d.streak ?? 1))),
+      lastCheckInDate: d.lastCheckInDate ? String(d.lastCheckInDate) : null,
+      gamesPlayed: Math.max(0, Math.floor(Number(d.gamesPlayed ?? 0))),
+      gamesWon: Math.max(0, Math.floor(Number(d.gamesWon ?? 0))),
+      dailyGamesDate: String(d.dailyGamesDate || today),
+      dailyGamesCount: Math.max(0, Math.floor(Number(d.dailyGamesCount ?? 0))),
+      dailyUniqueGames: Array.isArray(d.dailyUniqueGames) ? d.dailyUniqueGames.map(String) : [],
+      dailyCoinsEarned: Math.max(0, Math.floor(Number(d.dailyCoinsEarned ?? 0))),
+      dailyAdsDate: String(d.dailyAdsDate || today),
+      dailyAdsCount: Math.max(0, Math.floor(Number(d.dailyAdsCount ?? 0))),
+      completedDailyTasks:
+        d.completedDailyTasks && typeof d.completedDailyTasks === 'object'
+          ? (d.completedDailyTasks as Record<string, string>)
+          : {},
+      redeemedPromos: Array.isArray(d.redeemedPromos) ? d.redeemedPromos.map(String) : [],
+      gameStats:
+        d.gameStats && typeof d.gameStats === 'object'
+          ? (d.gameStats as PlayerProfile['gameStats'])
+          : {},
+      redeemHistory,
+      activity,
+      updatedAt: toIsoString(d.updatedAt),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, playerPath);
+  }
+}
+
+export async function saveCloudPlayer(uid: string, player: PlayerProfile): Promise<void> {
+  const playerPath = `players/${uid}`;
+  const today = new Date().toISOString().slice(0, 10);
+
+  const mutablePayload = {
+    playerId: String(player.id).slice(0, 32),
+    name: (String(player.name || 'Player').trim() || 'Player').slice(0, 40),
+    coins: Math.max(0, Math.floor(Number(player.coins || 0))),
+    totalEarned: Math.max(0, Math.floor(Number(player.totalEarned || 0))),
+    streak: Math.max(0, Math.floor(Number(player.streak || 1))),
+    lastCheckInDate: String(player.lastCheckInDate || '').slice(0, 20),
+    gamesPlayed: Math.max(0, Math.floor(Number(player.gamesPlayed || 0))),
+    gamesWon: Math.max(0, Math.floor(Number(player.gamesWon || 0))),
+    dailyGamesDate: String(player.dailyGamesDate || today).slice(0, 20),
+    dailyGamesCount: Math.max(0, Math.floor(Number(player.dailyGamesCount || 0))),
+    dailyUniqueGames: (player.dailyUniqueGames || []).slice(0, 20).map(String),
+    dailyCoinsEarned: Math.max(0, Math.floor(Number(player.dailyCoinsEarned || 0))),
+    dailyAdsDate: String(player.dailyAdsDate || today).slice(0, 20),
+    dailyAdsCount: Math.max(0, Math.floor(Number(player.dailyAdsCount || 0))),
+    completedDailyTasks: player.completedDailyTasks || {},
+    redeemedPromos: (player.redeemedPromos || []).slice(0, 100).map(String),
+    gameStats: player.gameStats || {},
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    const ref = doc(db, 'players', uid);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid,
+        ...mutablePayload,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, mutablePayload);
+    }
+
+    const existingActSnap = await getDocs(collection(db, 'players', uid, 'activity'));
+    const existingActIds = new Set(existingActSnap.docs.map((d) => d.id));
+    for (const act of (player.activity || []).slice(0, 20)) {
+      const docId = sanitizeIdForFirestore(act.id);
+      if (!existingActIds.has(docId)) {
+        await setDoc(doc(db, 'players', uid, 'activity', docId), {
+          id: docId,
+          uid,
+          type: act.type,
+          title: String(act.title || 'Activity').slice(0, 120),
+          delta: Math.floor(Number(act.delta || 0)),
+          createdAt: serverTimestamp(),
+        });
+      }
+    }
+
+    const existingRedeemSnap = await getDocs(collection(db, 'players', uid, 'redeems'));
+    const existingRedeemIds = new Set(existingRedeemSnap.docs.map((d) => d.id));
+    for (const rec of (player.redeemHistory || []).slice(0, 25)) {
+      const docId = sanitizeIdForFirestore(rec.id);
+      if (!existingRedeemIds.has(docId) && rec.status === 'Pending Admin') {
+        const batch = writeBatch(db);
+        const redeemPayload = {
+          id: docId,
+          uid,
+          playerId: mutablePayload.playerId,
+          playerName: mutablePayload.name,
+          rewardId: String(rec.rewardId || 'reward').slice(0, 40),
+          rewardTitle: String(rec.rewardTitle || 'Reward').slice(0, 120),
+          cost: Math.max(0, Math.floor(Number(rec.cost || 0))),
+          voucherCode: String(rec.voucherCode || 'AWAITING-ADMIN-CODE').slice(0, 80),
+          accountInfo: String(rec.accountInfo || mutablePayload.playerId).slice(0, 100),
+          status: 'Pending Admin' as const,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        batch.set(doc(db, 'players', uid, 'redeems', docId), redeemPayload);
+        batch.set(doc(db, 'redeemRequests', docId), redeemPayload);
+        await batch.commit();
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, playerPath);
+  }
+}
+
+export async function createCloudRedeem(
+  uid: string,
+  playerId: string,
+  playerName: string,
+  rec: RedeemRecord
+): Promise<void> {
+  const docId = sanitizeIdForFirestore(rec.id);
+  const path = `players/${uid}/redeems/${docId}`;
+  try {
+    const batch = writeBatch(db);
+    const payload = {
+      id: docId,
+      uid,
+      playerId: String(playerId).slice(0, 32),
+      playerName: (String(playerName || 'Player').trim() || 'Player').slice(0, 40),
+      rewardId: String(rec.rewardId || 'reward').slice(0, 40),
+      rewardTitle: String(rec.rewardTitle || 'Reward').slice(0, 120),
+      cost: Math.max(0, Math.floor(Number(rec.cost || 0))),
+      voucherCode: String(rec.voucherCode || 'AWAITING-ADMIN-CODE').slice(0, 80),
+      accountInfo: String(rec.accountInfo || playerId).slice(0, 100),
+      status: 'Pending Admin' as const,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    batch.set(doc(db, 'players', uid, 'redeems', docId), payload);
+    batch.set(doc(db, 'redeemRequests', docId), payload);
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export function subscribeCloudRedeems(
+  uid: string,
+  onRedeems: (records: RedeemRecord[]) => void
+): () => void {
+  const path = `players/${uid}/redeems`;
+  const q = query(collection(db, 'players', uid, 'redeems'), orderBy('createdAt', 'desc'));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const records: RedeemRecord[] = snapshot.docs.map((d) => {
+        const rd = d.data();
+        return {
+          id: String(rd.id || d.id),
+          rewardId: String(rd.rewardId || ''),
+          rewardTitle: String(rd.rewardTitle || ''),
+          cost: Number(rd.cost || 0),
+          voucherCode: String(rd.voucherCode || ''),
+          accountInfo: String(rd.accountInfo || ''),
+          status: rd.status === 'Verified & Issued' ? 'Verified & Issued' : 'Pending Admin',
+          createdAt: toIsoString(rd.createdAt),
+        };
+      });
+      onRedeems(records);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+  );
+}
+
+export async function loadCloudAdMobConfig(): Promise<AdMobConfig | null> {
+  try {
+    const snap = await getDoc(doc(db, 'config', 'admob'));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      enabled: Boolean(d.enabled),
+      provider: d.provider || 'android_admob',
+      appId: String(d.appId || ''),
+      rewardedUnitId: String(d.rewardedUnitId || ''),
+      adsenseClientId: String(d.adsenseClientId || ''),
+      adsenseSlotId: String(d.adsenseSlotId || ''),
+      gptAdUnitPath: String(d.gptAdUnitPath || ''),
+      vastTagUrl: String(d.vastTagUrl || ''),
+      rewardCoins: Number(d.rewardCoins || 50),
+      dailyLimit: Number(d.dailyLimit || 2),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveCloudAdMobConfig(cfg: AdMobConfig): Promise<void> {
+  const path = 'config/admob';
+  try {
+    await setDoc(doc(db, 'config', 'admob'), {
+      enabled: Boolean(cfg.enabled),
+      provider: cfg.provider,
+      appId: String(cfg.appId || '').slice(0, 80),
+      rewardedUnitId: String(cfg.rewardedUnitId || '').slice(0, 80),
+      adsenseClientId: String(cfg.adsenseClientId || '').slice(0, 60),
+      adsenseSlotId: String(cfg.adsenseSlotId || '').slice(0, 40),
+      gptAdUnitPath: String(cfg.gptAdUnitPath || '').slice(0, 120),
+      vastTagUrl: String(cfg.vastTagUrl || '').slice(0, 600),
+      rewardCoins: Math.max(5, Math.min(200, Math.floor(Number(cfg.rewardCoins) || 50))),
+      dailyLimit: Math.max(1, Math.min(25, Math.floor(Number(cfg.dailyLimit) || 2))),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function loadCloudAdminRedeemRequests(): Promise<(AdminRedeemRequestItem & { uid?: string })[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'redeemRequests'), orderBy('createdAt', 'desc')));
+    return snap.docs.map((d) => {
+      const rd = d.data();
+      return {
+        id: String(rd.id || d.id),
+        uid: String(rd.uid || ''),
+        playerId: String(rd.playerId || ''),
+        playerName: String(rd.playerName || 'Player'),
+        rewardId: String(rd.rewardId || ''),
+        rewardTitle: String(rd.rewardTitle || ''),
+        cost: Number(rd.cost || 0),
+        voucherCode: String(rd.voucherCode || ''),
+        accountInfo: String(rd.accountInfo || ''),
+        status: rd.status === 'Verified & Issued' ? 'Verified & Issued' : 'Pending Admin',
+        createdAt: toIsoString(rd.createdAt),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function fulfillCloudRedeem(
+  targetUid: string,
+  redeemId: string,
+  voucherCode: string
+): Promise<void> {
+  const path = `redeemRequests/${redeemId}`;
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'redeemRequests', redeemId), {
+      voucherCode: voucherCode.slice(0, 80),
+      status: 'Verified & Issued',
+      updatedAt: serverTimestamp(),
+    });
+    if (targetUid) {
+      batch.update(doc(db, 'players', targetUid, 'redeems', redeemId), {
+        voucherCode: voucherCode.slice(0, 80),
+        status: 'Verified & Issued',
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveCloudPromoCode(entry: CustomPromoEntry): Promise<void> {
+  const codeId = sanitizeIdForFirestore(entry.code);
+  const path = `promoCodes/${codeId}`;
+  try {
+    await setDoc(doc(db, 'promoCodes', codeId), {
+      code: codeId.slice(0, 32),
+      coins: Math.max(5, Math.min(5000, Math.floor(Number(entry.coins) || 50))),
+      maxUses: Math.max(1, Math.min(1000, Math.floor(Number(entry.maxUses) || 1))),
+      usedByCount: Math.max(0, Math.floor(entry.usedBy?.length || 0)),
+      note: String(entry.note || '').slice(0, 80),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export async function lookupCloudPromoCode(code: string): Promise<{ code: string; coins: number; maxUses: number; usedByCount: number; note: string } | null> {
+  const codeId = sanitizeIdForFirestore(code.toUpperCase());
+  try {
+    const snap = await getDoc(doc(db, 'promoCodes', codeId));
+    if (!snap.exists()) return null;
+    const d = snap.data();
+    return {
+      code: String(d.code),
+      coins: Number(d.coins || 0),
+      maxUses: Number(d.maxUses || 1),
+      usedByCount: Number(d.usedByCount || 0),
+      note: String(d.note || ''),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function loadCloudUserRedeemsOnly(uid: string): Promise<RedeemRecord[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'redeemRequests'), where('uid', '==', uid))
+    );
+    return snap.docs.map((d) => {
+      const rd = d.data();
+      return {
+        id: String(rd.id || d.id),
+        rewardId: String(rd.rewardId || ''),
+        rewardTitle: String(rd.rewardTitle || ''),
+        cost: Number(rd.cost || 0),
+        voucherCode: String(rd.voucherCode || ''),
+        accountInfo: String(rd.accountInfo || ''),
+        status: rd.status === 'Verified & Issued' ? 'Verified & Issued' : 'Pending Admin',
+        createdAt: toIsoString(rd.createdAt),
+      };
+    });
+  } catch {
+    return [];
+  }
+}

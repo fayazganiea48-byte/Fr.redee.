@@ -1,0 +1,920 @@
+import express, { Request, Response, NextFunction } from 'express';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import { createServer as createViteServer } from 'vite';
+import { DAILY_TASKS, GAMES_CATALOG, REDEEM_CATALOG } from './src/data/catalog.ts';
+import type {
+  AdMobConfig,
+  AdminRedeemRequestItem,
+  CustomPromoEntry,
+  PlayerProfile,
+  RedeemRecord,
+} from './src/types.ts';
+
+const PORT = Number(process.env.PORT) || 3000;
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const STORE_PATH = path.join(DATA_DIR, 'fr_redee_store.json');
+
+interface StoreData {
+  players: Record<string, PlayerProfile>;
+  adminPasscodeHash?: string;
+  customCodes?: Record<string, CustomPromoEntry>;
+  adMobConfig?: AdMobConfig;
+}
+
+const DAILY_GAME_COIN_CAP = 60;
+
+const DEFAULT_PROMO_CODES: Record<string, number> = {
+  FR20: 20,
+  WELCOME15: 15,
+  BONUS10: 10,
+  GAMER25: 25,
+};
+
+const DEFAULT_VAST_TAG_URL =
+  'https://pubads.g.doubleclick.net/gampad/ads?iu=/21775744923/external/single_ad_samples&sz=640x480&cust_params=sample_ct%3Dlinear&ciu_szs=300x250%2C728x90&gdfp_req=1&output=vast&unviewed_position_start=1&env=vp&impl=s&correlator=';
+
+const DEFAULT_ADMOB_CONFIG: AdMobConfig = {
+  enabled: true,
+  provider: 'ima_vast',
+  appId: 'ca-app-pub-9467407353197845~3715808636',
+  rewardedUnitId: 'ca-app-pub-9467407353197845/7120489149',
+  adsenseClientId: 'ca-pub-9467407353197845',
+  adsenseSlotId: '',
+  gptAdUnitPath: '',
+  vastTagUrl: DEFAULT_VAST_TAG_URL,
+  rewardCoins: 50,
+  dailyLimit: 2,
+};
+
+const adminSessions = new Map<string, number>();
+
+function todayDateStr(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function yesterdayDateStr(): string {
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+function ensureStore(): StoreData {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(STORE_PATH)) {
+    const initial: StoreData = {
+      players: {},
+      customCodes: {},
+      adMobConfig: { ...DEFAULT_ADMOB_CONFIG },
+    };
+    fs.writeFileSync(STORE_PATH, JSON.stringify(initial, null, 2), 'utf-8');
+    return initial;
+  }
+  try {
+    const raw = fs.readFileSync(STORE_PATH, 'utf-8');
+    const parsed = JSON.parse(raw) as StoreData;
+    const mergedAdMob: AdMobConfig = {
+      ...DEFAULT_ADMOB_CONFIG,
+      ...(parsed?.adMobConfig || {}),
+    };
+    if (!mergedAdMob.appId) mergedAdMob.appId = DEFAULT_ADMOB_CONFIG.appId;
+    if (!mergedAdMob.rewardedUnitId) mergedAdMob.rewardedUnitId = DEFAULT_ADMOB_CONFIG.rewardedUnitId;
+    if (!mergedAdMob.adsenseClientId) mergedAdMob.adsenseClientId = DEFAULT_ADMOB_CONFIG.adsenseClientId;
+    if (!mergedAdMob.vastTagUrl) {
+      mergedAdMob.vastTagUrl = DEFAULT_VAST_TAG_URL;
+      if (mergedAdMob.provider === 'android_admob') {
+        mergedAdMob.provider = 'ima_vast';
+      }
+    }
+    return {
+      players: parsed?.players || {},
+      adminPasscodeHash: parsed?.adminPasscodeHash,
+      customCodes: parsed?.customCodes || {},
+      adMobConfig: mergedAdMob,
+    };
+  } catch {
+    return {
+      players: {},
+      customCodes: {},
+      adMobConfig: { ...DEFAULT_ADMOB_CONFIG },
+    };
+  }
+}
+
+let store: StoreData = ensureStore();
+
+function saveStore() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Failed to persist store:', err);
+  }
+}
+
+function hashPasscode(passcode: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(passcode.trim(), salt, 64).toString('hex');
+  return `${salt}:${hash}`;
+}
+
+function verifyPasscodeHash(passcode: string, stored: string): boolean {
+  const parts = stored.split(':');
+  if (parts.length !== 2) return false;
+  const [salt, expectedHex] = parts;
+  const actualBuf = crypto.scryptSync(passcode.trim(), salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function verifyEnvPasscode(passcode: string, envPasscode: string): boolean {
+  const a = Buffer.from(passcode.trim(), 'utf-8');
+  const b = Buffer.from(envPasscode.trim(), 'utf-8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function requireAdminAuth(req: Request, res: Response, next: NextFunction) {
+  const authHeader = req.headers.authorization || '';
+  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const expiry = token ? adminSessions.get(token) : undefined;
+  if (!expiry || expiry < Date.now()) {
+    if (token) adminSessions.delete(token);
+    res.status(401).json({ error: 'Admin authentication required.' });
+    return;
+  }
+  next();
+}
+
+function sanitizePlayerId(rawId: string): string {
+  const cleaned = rawId.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  return cleaned.slice(0, 24) || `FR-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+}
+
+function createInitialPlayer(id: string): PlayerProfile {
+  const today = todayDateStr();
+  return {
+    id,
+    name: `Player ${id.slice(-4)}`,
+    coins: 30,
+    totalEarned: 30,
+    streak: 1,
+    lastCheckInDate: null,
+    gamesPlayed: 0,
+    gamesWon: 0,
+    dailyGamesDate: today,
+    dailyGamesCount: 0,
+    dailyGamesWon: 0,
+    dailyUniqueGames: [],
+    dailyCoinsEarned: 0,
+    dailyGameCoinsEarned: 0,
+    dailyAdsDate: today,
+    dailyAdsCount: 0,
+    completedDailyTasks: {},
+    redeemedPromos: [],
+    gameStats: {},
+    redeemHistory: [],
+    activity: [
+      {
+        id: crypto.randomUUID(),
+        type: 'promo',
+        title: 'Starter Welcome Bonus',
+        delta: 30,
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function rolloverDailyIfNeeded(player: PlayerProfile): PlayerProfile {
+  const today = todayDateStr();
+  if (player.dailyGamesDate !== today) {
+    player.dailyGamesDate = today;
+    player.dailyGamesCount = 0;
+    player.dailyGamesWon = 0;
+    player.dailyUniqueGames = [];
+    player.dailyCoinsEarned = 0;
+    player.dailyGameCoinsEarned = 0;
+  } else {
+    player.dailyGamesWon = player.dailyGamesWon ?? 0;
+    player.dailyGameCoinsEarned = player.dailyGameCoinsEarned ?? 0;
+  }
+  if (player.dailyAdsDate !== today) {
+    player.dailyAdsDate = today;
+    player.dailyAdsCount = 0;
+  }
+  return player;
+}
+
+function getOrCreatePlayer(rawId: string): PlayerProfile {
+  const id = sanitizePlayerId(rawId);
+  if (!store.players[id]) {
+    store.players[id] = createInitialPlayer(id);
+    saveStore();
+  }
+  return rolloverDailyIfNeeded(store.players[id]);
+}
+
+function generateVoucherCode(prefix: string): string {
+  const seg = () => crypto.randomBytes(2).toString('hex').toUpperCase();
+  return `${prefix}-${seg()}-${seg()}-${seg()}`;
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json());
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, timestamp: new Date().toISOString() });
+  });
+
+  app.get('/api/ads/config', (_req, res) => {
+    const cfg = store.adMobConfig || DEFAULT_ADMOB_CONFIG;
+    res.json({ config: cfg });
+  });
+
+  app.get('/api/player/:id', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    saveStore();
+    res.json({ player });
+  });
+
+  const applySanitizedSnapshot = (target: PlayerProfile, snap: Record<string, unknown>): PlayerProfile => {
+    const today = todayDateStr();
+    const safeInt = (val: unknown, min: number, max: number, fallback: number) => {
+      const n = Math.floor(Number(val));
+      return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
+    };
+
+    const rawName = String(snap.name || target.name).trim().slice(0, 40);
+    if (rawName) target.name = rawName;
+    target.coins = safeInt(snap.coins, 0, 10000000, target.coins);
+    target.totalEarned = safeInt(snap.totalEarned, target.coins, 10000000, target.totalEarned);
+    target.streak = safeInt(snap.streak, 1, 10000, target.streak);
+    target.lastCheckInDate = snap.lastCheckInDate ? String(snap.lastCheckInDate).slice(0, 20) : null;
+    target.gamesPlayed = safeInt(snap.gamesPlayed, 0, 1000000, target.gamesPlayed);
+    target.gamesWon = safeInt(snap.gamesWon, 0, 1000000, target.gamesWon);
+    target.dailyGamesDate = String(snap.dailyGamesDate || today).slice(0, 20);
+    target.dailyGamesCount = safeInt(snap.dailyGamesCount, 0, 10000, target.dailyGamesCount);
+    target.dailyGamesWon = safeInt(snap.dailyGamesWon, 0, 10000, target.dailyGamesWon ?? 0);
+    target.dailyUniqueGames = Array.isArray(snap.dailyUniqueGames)
+      ? snap.dailyUniqueGames.map(String).slice(0, 20)
+      : target.dailyUniqueGames;
+    target.dailyCoinsEarned = safeInt(snap.dailyCoinsEarned, 0, 1000000, target.dailyCoinsEarned);
+    target.dailyGameCoinsEarned = safeInt(
+      snap.dailyGameCoinsEarned,
+      0,
+      1000000,
+      target.dailyGameCoinsEarned ?? 0
+    );
+    target.dailyAdsDate = String(snap.dailyAdsDate || today).slice(0, 20);
+    target.dailyAdsCount = safeInt(snap.dailyAdsCount, 0, 100, target.dailyAdsCount ?? 0);
+
+    if (snap.completedDailyTasks && typeof snap.completedDailyTasks === 'object') {
+      const cleanTasks: Record<string, string> = {};
+      for (const [k, v] of Object.entries(snap.completedDailyTasks as Record<string, unknown>).slice(0, 30)) {
+        cleanTasks[String(k).slice(0, 32)] = String(v).slice(0, 20);
+      }
+      target.completedDailyTasks = cleanTasks;
+    }
+
+    if (Array.isArray(snap.redeemedPromos)) {
+      target.redeemedPromos = Array.from(new Set(snap.redeemedPromos.map((c) => String(c).toUpperCase().slice(0, 32)))).slice(0, 100);
+    }
+
+    if (snap.gameStats && typeof snap.gameStats === 'object') {
+      const cleanStats: PlayerProfile['gameStats'] = {};
+      for (const [gid, st] of Object.entries(snap.gameStats as Record<string, unknown>).slice(0, 32)) {
+        if (st && typeof st === 'object') {
+          const obj = st as Record<string, unknown>;
+          cleanStats[String(gid).slice(0, 32)] = {
+            plays: safeInt(obj.plays, 0, 1000000, 0),
+            wins: safeInt(obj.wins, 0, 1000000, 0),
+            highScore: safeInt(obj.highScore, 0, 10000000, 0),
+            coinsWon: safeInt(obj.coinsWon, 0, 10000000, 0),
+          };
+        }
+      }
+      target.gameStats = cleanStats;
+    }
+
+    if (Array.isArray(snap.redeemHistory)) {
+      const byId = new Map<string, RedeemRecord>();
+      for (const r of [...snap.redeemHistory, ...target.redeemHistory]) {
+        if (!r || typeof r !== 'object') continue;
+        const obj = r as Record<string, unknown>;
+        const rid = String(obj.id || '').slice(0, 40);
+        if (!rid) continue;
+        const existingRec = byId.get(rid);
+        const nextStatus: RedeemRecord['status'] =
+          obj.status === 'Verified & Issued' ? 'Verified & Issued' : 'Pending Admin';
+        if (!existingRec || (existingRec.status === 'Pending Admin' && nextStatus === 'Verified & Issued')) {
+          byId.set(rid, {
+            id: rid,
+            rewardId: String(obj.rewardId || '').slice(0, 40),
+            rewardTitle: String(obj.rewardTitle || '').slice(0, 120),
+            cost: safeInt(obj.cost, 0, 1000000, 0),
+            voucherCode: String(obj.voucherCode || '').slice(0, 80),
+            accountInfo: String(obj.accountInfo || '').slice(0, 100),
+            status: nextStatus,
+            createdAt: String(obj.createdAt || new Date().toISOString()).slice(0, 40),
+          });
+        }
+      }
+      target.redeemHistory = Array.from(byId.values())
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, 50);
+    }
+
+    if (Array.isArray(snap.activity)) {
+      const allowedTypes = ['game', 'task', 'promo', 'redeem', 'ad', 'admin'];
+      const actMap = new Map<string, PlayerProfile['activity'][number]>();
+      for (const a of [...snap.activity, ...target.activity]) {
+        if (!a || typeof a !== 'object') continue;
+        const obj = a as Record<string, unknown>;
+        const aid = String(obj.id || '').slice(0, 64);
+        if (!aid || actMap.has(aid)) continue;
+        const actType = allowedTypes.includes(String(obj.type))
+          ? (String(obj.type) as PlayerProfile['activity'][number]['type'])
+          : 'game';
+        actMap.set(aid, {
+          id: aid,
+          type: actType,
+          title: String(obj.title || 'Activity').slice(0, 120),
+          delta: safeInt(obj.delta, -1000000, 1000000, 0),
+          timestamp: String(obj.timestamp || new Date().toISOString()).slice(0, 40),
+        });
+      }
+      target.activity = Array.from(actMap.values())
+        .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+        .slice(0, 40);
+    }
+
+    target.updatedAt = new Date().toISOString();
+    return rolloverDailyIfNeeded(target);
+  };
+
+  app.post('/api/player/:id/restore', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    const snap = req.body?.snapshot;
+    if (!snap || typeof snap !== 'object') {
+      res.status(400).json({ error: 'Invalid snapshot payload.' });
+      return;
+    }
+    const isFreshStarter =
+      player.gamesPlayed === 0 &&
+      player.redeemHistory.length === 0 &&
+      player.activity.length <= 1 &&
+      player.totalEarned <= 150;
+    if (!isFreshStarter) {
+      res.json({ player, restored: false });
+      return;
+    }
+    applySanitizedSnapshot(player, snap as Record<string, unknown>);
+    saveStore();
+    res.json({ player, restored: true });
+  });
+
+  app.post('/api/player/:id/merge-cloud', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    const cloud = req.body?.cloudProfile;
+    if (!cloud || typeof cloud !== 'object') {
+      res.status(400).json({ error: 'Invalid cloud profile payload.' });
+      return;
+    }
+    const cloudObj = cloud as Record<string, unknown>;
+    const cloudEarned = Math.floor(Number(cloudObj.totalEarned || 0));
+    const cloudPlayed = Math.floor(Number(cloudObj.gamesPlayed || 0));
+    if (cloudEarned >= player.totalEarned || cloudPlayed > player.gamesPlayed) {
+      applySanitizedSnapshot(player, cloudObj);
+    } else {
+      if (Array.isArray(cloudObj.redeemHistory) || Array.isArray(cloudObj.redeemedPromos)) {
+        applySanitizedSnapshot(player, {
+          ...player,
+          redeemHistory: cloudObj.redeemHistory,
+          redeemedPromos: Array.from(
+            new Set([
+              ...player.redeemedPromos,
+              ...(Array.isArray(cloudObj.redeemedPromos) ? cloudObj.redeemedPromos.map(String) : []),
+            ])
+          ),
+        });
+      }
+    }
+    saveStore();
+    res.json({ player });
+  });
+
+  app.post('/api/player/:id/rename', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    const name = String(req.body?.name || '').trim().slice(0, 28);
+    if (!name) {
+      res.status(400).json({ error: 'Display name cannot be empty.' });
+      return;
+    }
+    player.name = name;
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({ player });
+  });
+
+  app.post('/api/player/:id/game-reward', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    const { gameId, coinsEarned = 0, score = 0, won = false, coinBet = 0 } = req.body || {};
+
+    const gameMeta = GAMES_CATALOG.find((g) => g.id === gameId);
+    if (!gameMeta) {
+      res.status(400).json({ error: 'Unknown game identifier.' });
+      return;
+    }
+
+    const safeBet = Math.max(0, Math.min(100, Math.floor(Number(coinBet) || 0)));
+    if (safeBet > player.coins) {
+      res.status(400).json({ error: 'Not enough Task Coins for this wager.' });
+      return;
+    }
+
+    const safeReward = Math.max(0, Math.min(gameMeta.maxReward + safeBet * 3, Math.floor(Number(coinsEarned) || 0)));
+    const rawDelta = safeReward - safeBet;
+    const earnedGamesToday = player.dailyGameCoinsEarned ?? 0;
+    const netDelta =
+      rawDelta > 0
+        ? Math.min(rawDelta, Math.max(0, DAILY_GAME_COIN_CAP - earnedGamesToday))
+        : rawDelta;
+
+    player.coins = Math.max(0, player.coins + netDelta);
+    if (netDelta > 0) {
+      player.totalEarned += netDelta;
+      player.dailyCoinsEarned += netDelta;
+      player.dailyGameCoinsEarned = earnedGamesToday + netDelta;
+    }
+
+    player.gamesPlayed += 1;
+    if (won) {
+      player.gamesWon += 1;
+      player.dailyGamesWon = (player.dailyGamesWon ?? 0) + 1;
+    }
+    player.dailyGamesCount += 1;
+    if (!player.dailyUniqueGames.includes(gameId)) {
+      player.dailyUniqueGames.push(gameId);
+    }
+
+    const prev = player.gameStats[gameId] || { plays: 0, wins: 0, highScore: 0, coinsWon: 0 };
+    player.gameStats[gameId] = {
+      plays: prev.plays + 1,
+      wins: prev.wins + (won ? 1 : 0),
+      highScore: Math.max(prev.highScore, Math.floor(Number(score) || 0)),
+      coinsWon: prev.coinsWon + Math.max(0, netDelta),
+    };
+
+    if (netDelta !== 0) {
+      player.activity.unshift({
+        id: crypto.randomUUID(),
+        type: 'game',
+        title: `${gameMeta.title}${won ? ' (Win)' : ''}`,
+        delta: netDelta,
+        timestamp: new Date().toISOString(),
+      });
+      player.activity = player.activity.slice(0, 40);
+    }
+
+    const dailyCapReached = (player.dailyGameCoinsEarned ?? 0) >= DAILY_GAME_COIN_CAP;
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({
+      player,
+      netDelta,
+      dailyCapReached,
+      dailyGameCoinsEarned: player.dailyGameCoinsEarned ?? 0,
+      dailyGameCoinCap: DAILY_GAME_COIN_CAP,
+    });
+  });
+
+  app.post('/api/player/:id/watch-ad', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    const cfg = store.adMobConfig || DEFAULT_ADMOB_CONFIG;
+    if (!cfg.enabled) {
+      res.status(400).json({ error: 'Rewarded ads are currently paused by admin.' });
+      return;
+    }
+    const todayCount = player.dailyAdsCount ?? 0;
+    if (todayCount >= cfg.dailyLimit) {
+      res.status(400).json({ error: `Daily ad limit (${cfg.dailyLimit}/day) reached. Come back tomorrow.` });
+      return;
+    }
+
+    const reward = Math.max(1, Math.min(200, Math.floor(cfg.rewardCoins || 50)));
+    player.dailyAdsDate = todayDateStr();
+    player.dailyAdsCount = todayCount + 1;
+    player.coins += reward;
+    player.totalEarned += reward;
+    player.dailyCoinsEarned += reward;
+    player.activity.unshift({
+      id: crypto.randomUUID(),
+      type: 'ad',
+      title: `Google AdMob Rewarded Ad`,
+      delta: reward,
+      timestamp: new Date().toISOString(),
+    });
+    player.activity = player.activity.slice(0, 40);
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({ player, reward });
+  });
+
+  app.post('/api/player/:id/task', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    const taskId = String(req.body?.taskId || '');
+    const task = DAILY_TASKS.find((t) => t.id === taskId);
+    if (!task) {
+      res.status(400).json({ error: 'Unknown task.' });
+      return;
+    }
+
+    const today = todayDateStr();
+    if (player.completedDailyTasks[taskId] === today) {
+      res.status(400).json({ error: 'Task already claimed today.' });
+      return;
+    }
+
+    if (task.type === 'plays' && player.dailyGamesCount < task.target) {
+      res.status(400).json({ error: `Play ${task.target} games today to unlock this reward.` });
+      return;
+    }
+    if (task.type === 'wins' && (player.dailyGamesWon ?? 0) < task.target) {
+      res.status(400).json({ error: `Win ${task.target} games today first.` });
+      return;
+    }
+    if (task.type === 'unique' && player.dailyUniqueGames.length < task.target) {
+      res.status(400).json({ error: `Play ${task.target} different games today first.` });
+      return;
+    }
+    if (task.type === 'coins' && (player.dailyGameCoinsEarned ?? 0) < task.target) {
+      res.status(400).json({ error: `Earn ${task.target} coins from mini-games today first.` });
+      return;
+    }
+
+    if (task.type === 'checkin') {
+      const yesterday = yesterdayDateStr();
+      if (player.lastCheckInDate === yesterday) {
+        player.streak += 1;
+      } else if (player.lastCheckInDate !== today) {
+        player.streak = Math.max(1, player.lastCheckInDate ? 1 : player.streak);
+      }
+      player.lastCheckInDate = today;
+    }
+
+    player.completedDailyTasks[taskId] = today;
+    player.coins += task.reward;
+    player.totalEarned += task.reward;
+    player.activity.unshift({
+      id: crypto.randomUUID(),
+      type: 'task',
+      title: `Task: ${task.title}`,
+      delta: task.reward,
+      timestamp: new Date().toISOString(),
+    });
+    player.activity = player.activity.slice(0, 40);
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({ player });
+  });
+
+  app.post('/api/player/:id/promo', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    const code = String(req.body?.code || '').trim().toUpperCase();
+    if (!code) {
+      res.status(400).json({ error: 'Please enter a code.' });
+      return;
+    }
+    if (player.redeemedPromos.includes(code)) {
+      res.status(400).json({ error: 'Code already redeemed on this account.' });
+      return;
+    }
+
+    const customCode = store.customCodes?.[code];
+    let bonus = DEFAULT_PROMO_CODES[code];
+    let noteTitle = `Promo Code ${code}`;
+
+    if (customCode) {
+      if (customCode.usedBy.length >= customCode.maxUses) {
+        res.status(400).json({ error: 'This admin code has reached its redemption limit.' });
+        return;
+      }
+      bonus = customCode.coins;
+      noteTitle = customCode.note ? `Admin Gift (${customCode.note})` : `Admin Code ${code}`;
+      customCode.usedBy.push(player.id);
+    }
+
+    if (!bonus) {
+      res.status(400).json({ error: 'Invalid code. Try FR20 or an Admin-issued code.' });
+      return;
+    }
+
+    player.redeemedPromos.push(code);
+    player.coins += bonus;
+    player.totalEarned += bonus;
+    player.activity.unshift({
+      id: crypto.randomUUID(),
+      type: 'promo',
+      title: noteTitle,
+      delta: bonus,
+      timestamp: new Date().toISOString(),
+    });
+    player.activity = player.activity.slice(0, 40);
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({ player, bonus });
+  });
+
+  app.post('/api/player/:id/redeem', (req, res) => {
+    const player = getOrCreatePlayer(req.params.id);
+    const rewardId = String(req.body?.rewardId || '');
+    const accountInfo = String(req.body?.accountInfo || '').trim().slice(0, 80) || player.id;
+
+    const item = REDEEM_CATALOG.find((r) => r.id === rewardId);
+    if (!item) {
+      res.status(400).json({ error: 'Reward item not found.' });
+      return;
+    }
+
+    if (player.coins < item.cost) {
+      res.status(400).json({ error: `Need ${item.cost - player.coins} more Task Coins to redeem.` });
+      return;
+    }
+
+    player.coins -= item.cost;
+    const record: RedeemRecord = {
+      id: `TXN-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      rewardId: item.id,
+      rewardTitle: `${item.title} (${item.denomination})`,
+      cost: item.cost,
+      voucherCode: 'AWAITING-ADMIN-CODE',
+      accountInfo,
+      status: 'Pending Admin',
+      createdAt: new Date().toISOString(),
+    };
+
+    player.redeemHistory.unshift(record);
+    player.activity.unshift({
+      id: crypto.randomUUID(),
+      type: 'redeem',
+      title: `Requested ${item.denomination} ${item.title}`,
+      delta: -item.cost,
+      timestamp: new Date().toISOString(),
+    });
+    player.activity = player.activity.slice(0, 40);
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({ player, record });
+  });
+
+  app.get('/api/leaderboard', (_req, res) => {
+    const list = Object.values(store.players)
+      .sort((a, b) => b.totalEarned - a.totalEarned)
+      .slice(0, 12)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        totalEarned: p.totalEarned,
+        gamesPlayed: p.gamesPlayed,
+        streak: p.streak,
+      }));
+    res.json({ leaderboard: list });
+  });
+
+  app.get('/api/admin/status', (_req, res) => {
+    const hasEnv = Boolean(process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0);
+    const configured = hasEnv || Boolean(store.adminPasscodeHash);
+    res.json({ configured });
+  });
+
+  app.post('/api/admin/bootstrap', (req, res) => {
+    const envPass = process.env.ADMIN_PASSCODE?.trim();
+    if (envPass || store.adminPasscodeHash) {
+      res.status(409).json({ error: 'Admin passcode is already configured.' });
+      return;
+    }
+    const passcode = String(req.body?.passcode || '').trim();
+    if (passcode.length < 4) {
+      res.status(400).json({ error: 'Passcode must be at least 4 characters.' });
+      return;
+    }
+    store.adminPasscodeHash = hashPasscode(passcode);
+    saveStore();
+    const token = crypto.randomBytes(24).toString('hex');
+    adminSessions.set(token, Date.now() + 1000 * 60 * 60 * 12);
+    res.json({ token });
+  });
+
+  app.post('/api/admin/login', (req, res) => {
+    const passcode = String(req.body?.passcode || '').trim();
+    const envPass = process.env.ADMIN_PASSCODE?.trim();
+
+    let valid = false;
+    if (envPass) {
+      valid = verifyEnvPasscode(passcode, envPass);
+    } else if (store.adminPasscodeHash) {
+      valid = verifyPasscodeHash(passcode, store.adminPasscodeHash);
+    }
+
+    if (!valid) {
+      res.status(401).json({ error: 'Incorrect admin passcode.' });
+      return;
+    }
+
+    const token = crypto.randomBytes(24).toString('hex');
+    adminSessions.set(token, Date.now() + 1000 * 60 * 60 * 12);
+    res.json({ token });
+  });
+
+  app.get('/api/admin/overview', requireAdminAuth, (_req, res) => {
+    const requests: AdminRedeemRequestItem[] = [];
+    const playersSummary = Object.values(store.players).map((p) => {
+      for (const r of p.redeemHistory) {
+        requests.push({ ...r, playerId: p.id, playerName: p.name });
+      }
+      return {
+        id: p.id,
+        name: p.name,
+        coins: p.coins,
+        totalEarned: p.totalEarned,
+        gamesPlayed: p.gamesPlayed,
+      };
+    });
+    requests.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    res.json({
+      requests,
+      players: playersSummary,
+      customCodes: Object.values(store.customCodes || {}).sort((a, b) =>
+        b.createdAt.localeCompare(a.createdAt)
+      ),
+      adMobConfig: store.adMobConfig || DEFAULT_ADMOB_CONFIG,
+    });
+  });
+
+  app.post('/api/admin/fulfill-redeem', requireAdminAuth, (req, res) => {
+    const { playerId, txnId, voucherCode } = req.body || {};
+    const player = store.players[String(playerId || '')];
+    if (!player) {
+      res.status(404).json({ error: 'Player not found.' });
+      return;
+    }
+    const rec = player.redeemHistory.find((r) => r.id === txnId);
+    if (!rec) {
+      res.status(404).json({ error: 'Redeem request not found.' });
+      return;
+    }
+    const finalCode = String(voucherCode || '').trim() || generateVoucherCode('FRG');
+    rec.voucherCode = finalCode;
+    rec.status = 'Verified & Issued';
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({ ok: true, record: rec });
+  });
+
+  app.post('/api/admin/issue-direct-voucher', requireAdminAuth, (req, res) => {
+    const { targetPlayerId, title, voucherCode } = req.body || {};
+    const player = getOrCreatePlayer(String(targetPlayerId || ''));
+    const code = String(voucherCode || '').trim() || generateVoucherCode('FRG');
+    const rewardTitle = String(title || '').trim() || 'Admin Gift Redeem Code';
+
+    const record: RedeemRecord = {
+      id: `ADM-${crypto.randomBytes(3).toString('hex').toUpperCase()}`,
+      rewardId: 'admin-direct',
+      rewardTitle,
+      cost: 0,
+      voucherCode: code,
+      accountInfo: player.id,
+      status: 'Verified & Issued',
+      createdAt: new Date().toISOString(),
+    };
+    player.redeemHistory.unshift(record);
+    player.activity.unshift({
+      id: crypto.randomUUID(),
+      type: 'admin',
+      title: `Admin Issued: ${rewardTitle}`,
+      delta: 0,
+      timestamp: new Date().toISOString(),
+    });
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({ ok: true, record, playerId: player.id });
+  });
+
+  app.post('/api/admin/create-code', requireAdminAuth, (req, res) => {
+    const rawCode = String(req.body?.code || '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+    const code = rawCode || generateVoucherCode('FR');
+    const coins = Math.max(5, Math.min(5000, Math.floor(Number(req.body?.coins) || 50)));
+    const maxUses = Math.max(1, Math.min(1000, Math.floor(Number(req.body?.maxUses) || 1)));
+    const note = String(req.body?.note || '').trim().slice(0, 60);
+
+    if (!store.customCodes) store.customCodes = {};
+    store.customCodes[code] = {
+      code,
+      coins,
+      maxUses,
+      usedBy: [],
+      note,
+      createdAt: new Date().toISOString(),
+    };
+    saveStore();
+    res.json({ ok: true, entry: store.customCodes[code] });
+  });
+
+  app.post('/api/admin/adjust-coins', requireAdminAuth, (req, res) => {
+    const player = getOrCreatePlayer(String(req.body?.playerId || ''));
+    const delta = Math.max(-5000, Math.min(5000, Math.floor(Number(req.body?.delta) || 0)));
+    if (delta === 0) {
+      res.status(400).json({ error: 'Enter a non-zero coin amount.' });
+      return;
+    }
+    player.coins = Math.max(0, player.coins + delta);
+    if (delta > 0) player.totalEarned += delta;
+    player.activity.unshift({
+      id: crypto.randomUUID(),
+      type: 'admin',
+      title: `Admin Balance Adjustment`,
+      delta,
+      timestamp: new Date().toISOString(),
+    });
+    player.activity = player.activity.slice(0, 40);
+    player.updatedAt = new Date().toISOString();
+    saveStore();
+    res.json({ ok: true, player });
+  });
+
+  app.post('/api/admin/admob-config', requireAdminAuth, (req, res) => {
+    const {
+      enabled,
+      provider,
+      appId,
+      rewardedUnitId,
+      adsenseClientId,
+      adsenseSlotId,
+      gptAdUnitPath,
+      vastTagUrl,
+      rewardCoins,
+      dailyLimit,
+    } = req.body || {};
+
+    const allowedProviders = ['ima_vast', 'adsense_h5', 'gpt_rewarded', 'android_admob'];
+    const safeProvider = allowedProviders.includes(provider) ? provider : 'android_admob';
+
+    const rawVast = String(vastTagUrl || '').trim();
+    let safeVast = '';
+    if (rawVast) {
+      try {
+        const parsed = new URL(rawVast);
+        if (parsed.protocol === 'https:') {
+          safeVast = rawVast.slice(0, 600);
+        }
+      } catch {
+        // ignore invalid URL
+      }
+    }
+
+    store.adMobConfig = {
+      enabled: Boolean(enabled ?? true),
+      provider: safeProvider,
+      appId: String(appId || '').trim().slice(0, 80),
+      rewardedUnitId: String(rewardedUnitId || '').trim().slice(0, 80),
+      adsenseClientId: String(adsenseClientId || '').trim().slice(0, 60),
+      adsenseSlotId: String(adsenseSlotId || '').trim().slice(0, 40),
+      gptAdUnitPath: String(gptAdUnitPath || '').trim().slice(0, 120),
+      vastTagUrl: safeVast,
+      rewardCoins: Math.max(5, Math.min(200, Math.floor(Number(rewardCoins) || 50))),
+      dailyLimit: Math.max(1, Math.min(25, Math.floor(Number(dailyLimit) || 2))),
+    };
+    saveStore();
+    res.json({ ok: true, config: store.adMobConfig });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`FR Redee server running at http://localhost:${PORT}`);
+  });
+}
+
+startServer();

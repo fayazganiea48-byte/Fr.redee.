@@ -1,0 +1,142 @@
+export type GameId =
+  | 'spin-wheel'
+  | 'scratch-card'
+  | 'memory-flip'
+  | 'number-guess'
+  | 'reaction-tap'
+  | 'math-blitz'
+  | 'tic-tac-toe'
+  | 'rps-duel'
+  | 'mine-field'
+  | 'color-match'
+  | 'whack-mole'
+  | 'mini-2048'
+  | 'snake-classic'
+  | 'brick-breaker'
+  | 'word-scramble'
+  | 'dice-7up';
+
+export type GameCategory = 'All' | 'Luck' | 'Puzzle' | 'Arcade' | 'Strategy';
+
+export interface GameMeta {
+  id: GameId;
+  title: string;
+  titleHi: string;
+  category: Exclude<GameCategory, 'All'>;
+  maxReward: number;
+  summary: string;
+  summaryHi: string;
+  controlsHint: string;
+  accentColor: string;
+}
+
+export interface GameStat {
+  plays: number;
+  wins: number;
+  highScore: number;
+  coinsWon: number;
+}
+
+export interface ActivityEntry {
+  id: string;
+  type: 'game' | 'task' | 'promo' | 'redeem' | 'ad' | 'admin';
+  title: string;
+  delta: number;
+  timestamp: string;
+}
+
+export interface RedeemRecord {
+  id: string;
+  rewardId: string;
+  rewardTitle: string;
+  cost: number;
+  voucherCode: string;
+  accountInfo: string;
+  status: 'Pending Admin' | 'Verified & Issued';
+  createdAt: string;
+}
+
+export interface PlayerProfile {
+  id: string;
+  name: string;
+  coins: number;
+  totalEarned: number;
+  streak: number;
+  lastCheckInDate: string | null;
+  gamesPlayed: number;
+  gamesWon: number;
+  dailyGamesDate: string;
+  dailyGamesCount: number;
+  dailyGamesWon?: number;
+  dailyUniqueGames: string[];
+  dailyCoinsEarned: number;
+  dailyGameCoinsEarned?: number;
+  dailyAdsDate?: string;
+  dailyAdsCount?: number;
+  completedDailyTasks: Record<string, string>;
+  redeemedPromos: string[];
+  gameStats: Record<string, GameStat>;
+  redeemHistory: RedeemRecord[];
+  activity: ActivityEntry[];
+  updatedAt: string;
+}
+
+export interface CustomPromoEntry {
+  code: string;
+  coins: number;
+  maxUses: number;
+  usedBy: string[];
+  note: string;
+  createdAt: string;
+}
+
+export type GoogleAdProvider = 'ima_vast' | 'adsense_h5' | 'gpt_rewarded' | 'android_admob';
+
+export interface AdMobConfig {
+  enabled: boolean;
+  provider: GoogleAdProvider;
+  appId: string;
+  rewardedUnitId: string;
+  adsenseClientId: string;
+  adsenseSlotId?: string;
+  gptAdUnitPath: string;
+  vastTagUrl: string;
+  rewardCoins: number;
+  dailyLimit: number;
+}
+
+export interface AdminRedeemRequestItem extends RedeemRecord {
+  playerId: string;
+  playerName: string;
+}
+
+export interface TaskDefinition {
+  id: string;
+  title: string;
+  titleHi: string;
+  description: string;
+  descriptionHi: string;
+  reward: number;
+  target: number;
+  type: 'checkin' | 'plays' | 'wins' | 'unique' | 'coins';
+}
+
+export interface RedeemItem {
+  id: string;
+  title: string;
+  titleHi: string;
+  provider: string;
+  denomination: string;
+  cost: number;
+  category: 'Gift Cards' | 'UPI & Cash' | 'Game Credits';
+  placeholder: string;
+  placeholderHi: string;
+}
+
+export interface LeaderboardEntry {
+  id: string;
+  name: string;
+  totalEarned: number;
+  gamesPlayed: number;
+  streak: number;
+}

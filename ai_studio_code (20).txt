@@ -1,0 +1,1190 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Gamepad2,
+  ListChecks,
+  ShoppingBag,
+  History,
+  Menu,
+  Coins,
+  Search,
+  Copy,
+  Check,
+  ArrowUpRight,
+  Gift,
+  Play,
+  Tv,
+} from 'lucide-react';
+import { DAILY_TASKS, GAMES_CATALOG, PROMO_HINTS, REDEEM_CATALOG } from './data/catalog';
+import {
+  AdMobConfig,
+  GameCategory,
+  GameMeta,
+  LeaderboardEntry,
+  PlayerProfile,
+  RedeemItem,
+  RedeemRecord,
+} from './types';
+import { GameArenaModal } from './components/GameArenaModal';
+import { GameResultPayload } from './components/games/LuckGames';
+import { ProfileSidebar } from './components/ProfileSidebar';
+import { RedeemModal } from './components/RedeemModal';
+import { AdminPanelModal } from './components/AdminPanelModal';
+import { AdMobRewardModal } from './components/AdMobRewardModal';
+import { GoogleAdUnit } from './components/GoogleAdUnit';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import {
+  auth,
+  createCloudRedeem,
+  loadCloudAdMobConfig,
+  loadCloudPlayer,
+  saveCloudPlayer,
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeCloudRedeems,
+} from './firebase';
+
+type NavTab = 'games' | 'tasks' | 'redeem' | 'history';
+
+const STORAGE_PLAYER_KEY = 'fr_redee_player_id';
+const STORAGE_SNAPSHOT_KEY = 'fr_redee_player_snapshot_v1';
+const COOKIE_PLAYER_KEY = 'fr_redee_pid';
+
+function readCookie(name: string): string | null {
+  try {
+    const m = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
+    return m ? decodeURIComponent(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writePlayerIdEverywhere(id: string) {
+  try {
+    localStorage.setItem(STORAGE_PLAYER_KEY, id);
+  } catch {
+    // ignore storage quota errors
+  }
+  try {
+    document.cookie = `${COOKIE_PLAYER_KEY}=${encodeURIComponent(id)}; max-age=31536000; path=/; SameSite=Lax`;
+  } catch {
+    // ignore cookie errors
+  }
+}
+
+function getOrGenerateLocalId(): string {
+  try {
+    const ls = localStorage.getItem(STORAGE_PLAYER_KEY);
+    if (ls && ls.trim().length >= 4) {
+      writePlayerIdEverywhere(ls.trim());
+      return ls.trim();
+    }
+  } catch {
+    // ignore
+  }
+  const fromCookie = readCookie(COOKIE_PLAYER_KEY);
+  if (fromCookie && fromCookie.trim().length >= 4) {
+    writePlayerIdEverywhere(fromCookie.trim());
+    return fromCookie.trim();
+  }
+  const generated = `FR-${Math.random().toString(36).slice(2, 6).toUpperCase()}-${Math.random()
+    .toString(36)
+    .slice(2, 6)
+    .toUpperCase()}`;
+  writePlayerIdEverywhere(generated);
+  return generated;
+}
+
+function saveLocalSnapshot(p: PlayerProfile) {
+  try {
+    localStorage.setItem(`${STORAGE_SNAPSHOT_KEY}_${p.id}`, JSON.stringify(p));
+    localStorage.setItem(STORAGE_SNAPSHOT_KEY, JSON.stringify(p));
+  } catch {
+    // ignore
+  }
+}
+
+function loadLocalSnapshot(id: string): PlayerProfile | null {
+  try {
+    const raw =
+      localStorage.getItem(`${STORAGE_SNAPSHOT_KEY}_${id}`) ||
+      localStorage.getItem(STORAGE_SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PlayerProfile;
+    if (parsed && parsed.id === id) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function hasSavedProgress(p: PlayerProfile | null): boolean {
+  if (!p) return false;
+  const isStarterCoins =
+    (p.coins === 30 && p.totalEarned === 30) || (p.coins === 150 && p.totalEarned === 150);
+  return (
+    p.gamesPlayed > 0 ||
+    p.redeemHistory.length > 0 ||
+    p.activity.length > 1 ||
+    !isStarterCoins ||
+    p.redeemedPromos.length > 0 ||
+    (p.dailyAdsCount ?? 0) > 0
+  );
+}
+
+export default function App() {
+  const [playerId, setPlayerId] = useState<string>(getOrGenerateLocalId);
+  const [player, setPlayer] = useState<PlayerProfile | null>(null);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const [activeTab, setActiveTab] = useState<NavTab>('games');
+  const [lang, setLang] = useState<'en' | 'hi'>('en');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  const [gameCategory, setGameCategory] = useState<GameCategory>('All');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeGame, setActiveGame] = useState<GameMeta | null>(null);
+
+  const [redeemCategory, setRedeemCategory] = useState<string>('All');
+  const [selectedRedeem, setSelectedRedeem] = useState<RedeemItem | null>(null);
+  const [copiedVoucher, setCopiedVoucher] = useState<string | null>(null);
+
+  const [promoInput, setPromoInput] = useState('');
+  const [promoMessage, setPromoMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const [taskFeedback, setTaskFeedback] = useState<string | null>(null);
+
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [adModalOpen, setAdModalOpen] = useState(false);
+  const [cloudUser, setCloudUser] = useState<User | null>(null);
+  const [cloudSyncBusy, setCloudSyncBusy] = useState(false);
+  const [adMobConfig, setAdMobConfig] = useState<AdMobConfig>({
+    enabled: true,
+    provider: 'ima_vast',
+    appId: 'ca-app-pub-9467407353197845~3715808636',
+    rewardedUnitId: 'ca-app-pub-9467407353197845/7120489149',
+    adsenseClientId: 'ca-pub-9467407353197845',
+    adsenseSlotId: '',
+    gptAdUnitPath: '',
+    vastTagUrl:
+      'https://pubads.g.doubleclick.net/gampad/ads?iu=/21775744923/external/single_ad_samples&sz=640x480&cust_params=sample_ct%3Dlinear&ciu_szs=300x250%2C728x90&gdfp_req=1&output=vast&unviewed_position_start=1&env=vp&impl=s&correlator=',
+    rewardCoins: 50,
+    dailyLimit: 2,
+  });
+
+  const commitPlayer = useCallback(
+    (next: PlayerProfile, syncToCloud = true) => {
+      setPlayer(next);
+      saveLocalSnapshot(next);
+      if (syncToCloud && cloudUser?.emailVerified) {
+        void saveCloudPlayer(cloudUser.uid, next).catch(() => {});
+      }
+    },
+    [cloudUser]
+  );
+
+  const fetchPlayerAndLeaderboard = useCallback(async (id: string) => {
+    try {
+      setSyncError(null);
+      const [pRes, lRes, aRes] = await Promise.all([
+        fetch(`/api/player/${encodeURIComponent(id)}`),
+        fetch('/api/leaderboard'),
+        fetch('/api/ads/config'),
+      ]);
+      if (!pRes.ok) throw new Error('Unable to sync player profile');
+      const pData = await pRes.json();
+      let resolvedPlayer: PlayerProfile = pData.player;
+
+      const localSnap = loadLocalSnapshot(id);
+      if (!hasSavedProgress(resolvedPlayer) && hasSavedProgress(localSnap)) {
+        const restoreRes = await fetch(`/api/player/${encodeURIComponent(id)}/restore`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ snapshot: localSnap }),
+        });
+        if (restoreRes.ok) {
+          const restored = await restoreRes.json();
+          if (restored.player) resolvedPlayer = restored.player;
+        } else if (localSnap) {
+          resolvedPlayer = localSnap;
+        }
+      }
+
+      setPlayer(resolvedPlayer);
+      saveLocalSnapshot(resolvedPlayer);
+
+      if (lRes.ok) {
+        const lData = await lRes.json();
+        setLeaderboard(lData.leaderboard || []);
+      }
+      if (aRes.ok) {
+        const aData = await aRes.json();
+        if (aData.config) setAdMobConfig(aData.config);
+      }
+    } catch {
+      const fallback = loadLocalSnapshot(id);
+      if (fallback) {
+        setPlayer(fallback);
+      } else {
+        setSyncError('Connection interrupted. Retrying...');
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchPlayerAndLeaderboard(playerId);
+  }, [playerId, fetchPlayerAndLeaderboard]);
+
+  useEffect(() => {
+    let unsubRedeems: (() => void) | null = null;
+    const unsubAuth = onAuthStateChanged(auth, async (user) => {
+      setCloudUser(user);
+      if (unsubRedeems) {
+        unsubRedeems();
+        unsubRedeems = null;
+      }
+      if (!user || !user.emailVerified) return;
+
+      setCloudSyncBusy(true);
+      try {
+        const [cloudProfile, cloudAds] = await Promise.all([
+          loadCloudPlayer(user.uid),
+          loadCloudAdMobConfig(),
+        ]);
+
+        if (cloudAds) {
+          setAdMobConfig((prev) => ({ ...prev, ...cloudAds }));
+        }
+
+        if (cloudProfile) {
+          const targetId = cloudProfile.id || playerId;
+          writePlayerIdEverywhere(targetId);
+          if (targetId !== playerId) setPlayerId(targetId);
+
+          const mergeRes = await fetch(`/api/player/${encodeURIComponent(targetId)}/merge-cloud`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cloudProfile }),
+          });
+          if (mergeRes.ok) {
+            const mergedData = await mergeRes.json();
+            if (mergedData.player) {
+              setPlayer(mergedData.player);
+              saveLocalSnapshot(mergedData.player);
+              void saveCloudPlayer(user.uid, mergedData.player).catch(() => {});
+            }
+          }
+        } else {
+          const currentSnap = loadLocalSnapshot(playerId);
+          if (currentSnap) {
+            await saveCloudPlayer(user.uid, currentSnap);
+          }
+        }
+
+        unsubRedeems = subscribeCloudRedeems(user.uid, (cloudRedeems) => {
+          setPlayer((prev) => {
+            if (!prev) return prev;
+            const byId = new Map<string, RedeemRecord>();
+            for (const r of [...prev.redeemHistory, ...cloudRedeems]) {
+              const existing = byId.get(r.id);
+              if (!existing || (existing.status === 'Pending Admin' && r.status === 'Verified & Issued')) {
+                byId.set(r.id, r);
+              }
+            }
+            const merged = Array.from(byId.values()).sort((a, b) =>
+              b.createdAt.localeCompare(a.createdAt)
+            );
+            const updated = { ...prev, redeemHistory: merged };
+            saveLocalSnapshot(updated);
+            return updated;
+          });
+        });
+      } catch {
+        // Fallback to local + server store seamlessly
+      } finally {
+        setCloudSyncBusy(false);
+      }
+    });
+
+    return () => {
+      unsubAuth();
+      if (unsubRedeems) unsubRedeems();
+    };
+  }, [playerId]);
+
+  const handleGoogleSignIn = async () => {
+    setCloudSyncBusy(true);
+    try {
+      await signInWithGoogle();
+    } catch {
+      // popup cancelled or blocked
+    } finally {
+      setCloudSyncBusy(false);
+    }
+  };
+
+  const handleGoogleSignOut = async () => {
+    await signOutGoogle();
+    setCloudUser(null);
+  };
+
+  const handleRecordReward = async (
+    gameId: string,
+    result: GameResultPayload
+  ): Promise<{ netDelta?: number; dailyCapReached?: boolean } | void> => {
+    if (!player) return;
+    try {
+      const res = await fetch(`/api/player/${encodeURIComponent(player.id)}/game-reward`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          gameId,
+          coinsEarned: result.coinsEarned,
+          score: result.score,
+          won: result.won,
+          coinBet: result.coinBet ?? 0,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        commitPlayer(data.player);
+        return { netDelta: data.netDelta, dailyCapReached: data.dailyCapReached };
+      }
+    } catch {
+      // ignore transient network error
+    }
+  };
+
+  const handleClaimTask = async (taskId: string) => {
+    if (!player) return;
+    setTaskFeedback(null);
+    const res = await fetch(`/api/player/${encodeURIComponent(player.id)}/task`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ taskId }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      commitPlayer(data.player);
+      setTaskFeedback(lang === 'hi' ? 'टास्क रिवॉर्ड सफलतापूर्वक क्लेम हुआ!' : 'Task reward credited to your wallet.');
+    } else {
+      setTaskFeedback(data.error || 'Could not claim task.');
+    }
+  };
+
+  const handleRedeemPromo = async (code: string): Promise<{ ok: boolean; message: string }> => {
+    if (!player) return { ok: false, message: 'Profile not loaded' };
+    const res = await fetch(`/api/player/${encodeURIComponent(player.id)}/promo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      commitPlayer(data.player);
+      return { ok: true, message: `+${data.bonus} Task Coins credited!` };
+    }
+    return { ok: false, message: data.error || 'Invalid promo code.' };
+  };
+
+  const handleInlinePromo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!promoInput.trim()) return;
+    const out = await handleRedeemPromo(promoInput.trim());
+    setPromoMessage({ ok: out.ok, text: out.message });
+    if (out.ok) setPromoInput('');
+  };
+
+  const handleConfirmRedeem = async (
+    rewardId: string,
+    accountInfo: string
+  ): Promise<{ ok: boolean; error?: string; record?: RedeemRecord }> => {
+    if (!player) return { ok: false, error: 'Profile unavailable' };
+    const res = await fetch(`/api/player/${encodeURIComponent(player.id)}/redeem`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rewardId, accountInfo }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      commitPlayer(data.player);
+      if (cloudUser?.emailVerified && data.record) {
+        void createCloudRedeem(
+          cloudUser.uid,
+          data.player.id,
+          data.player.name,
+          data.record
+        ).catch(() => {});
+      }
+      return { ok: true, record: data.record };
+    }
+    return { ok: false, error: data.error || 'Failed to redeem.' };
+  };
+
+  const handleRenamePlayer = async (name: string) => {
+    if (!player) return;
+    const res = await fetch(`/api/player/${encodeURIComponent(player.id)}/rename`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      commitPlayer(data.player);
+      fetchPlayerAndLeaderboard(player.id);
+    }
+  };
+
+  const handleSwitchPlayerId = async (newId: string) => {
+    const cleaned = newId.trim().toUpperCase();
+    if (!cleaned) return;
+    writePlayerIdEverywhere(cleaned);
+    setPlayerId(cleaned);
+  };
+
+  const handleClaimAdReward = async (): Promise<{ ok: boolean; reward?: number; error?: string }> => {
+    if (!player) return { ok: false, error: 'Player not loaded' };
+    try {
+      const res = await fetch(`/api/player/${encodeURIComponent(player.id)}/watch-ad`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (res.ok) {
+        commitPlayer(data.player);
+        return { ok: true, reward: data.reward };
+      }
+      return { ok: false, error: data.error || 'Could not credit ad reward.' };
+    } catch {
+      return { ok: false, error: 'Network error.' };
+    }
+  };
+
+  const filteredGames = useMemo(() => {
+    return GAMES_CATALOG.filter((g) => {
+      const matchesCat = gameCategory === 'All' || g.category === gameCategory;
+      const q = searchQuery.trim().toLowerCase();
+      const matchesSearch =
+        !q ||
+        g.title.toLowerCase().includes(q) ||
+        g.titleHi.toLowerCase().includes(q) ||
+        g.category.toLowerCase().includes(q);
+      return matchesCat && matchesSearch;
+    });
+  }, [gameCategory, searchQuery]);
+
+  const filteredRedeem = useMemo(() => {
+    if (redeemCategory === 'All') return REDEEM_CATALOG;
+    return REDEEM_CATALOG.filter((r) => r.category === redeemCategory);
+  }, [redeemCategory]);
+
+  const today = new Date().toISOString().slice(0, 10);
+
+  const getTaskProgress = (taskId: string): { current: number; target: number; eligible: boolean } => {
+    const task = DAILY_TASKS.find((t) => t.id === taskId);
+    if (!player || !task) return { current: 0, target: 1, eligible: false };
+    if (task.type === 'checkin') {
+      const claimed = player.completedDailyTasks[task.id] === today;
+      return { current: claimed ? 1 : 0, target: 1, eligible: !claimed };
+    }
+    if (task.type === 'plays') {
+      return {
+        current: Math.min(task.target, player.dailyGamesCount),
+        target: task.target,
+        eligible: player.dailyGamesCount >= task.target,
+      };
+    }
+    if (task.type === 'wins') {
+      const winsToday = player.dailyGamesWon ?? 0;
+      return {
+        current: Math.min(task.target, winsToday),
+        target: task.target,
+        eligible: winsToday >= task.target,
+      };
+    }
+    if (task.type === 'unique') {
+      return {
+        current: Math.min(task.target, player.dailyUniqueGames.length),
+        target: task.target,
+        eligible: player.dailyUniqueGames.length >= task.target,
+      };
+    }
+    const gameCoinsToday = player.dailyGameCoinsEarned ?? 0;
+    return {
+      current: Math.min(task.target, gameCoinsToday),
+      target: task.target,
+      eligible: gameCoinsToday >= task.target,
+    };
+  };
+
+  const copyCode = (code: string) => {
+    navigator.clipboard?.writeText(code).catch(() => {});
+    setCopiedVoucher(code);
+    setTimeout(() => setCopiedVoucher(null), 1800);
+  };
+
+  return (
+    <div className="min-h-screen bg-[#070a12] text-slate-100 flex flex-col pb-20 md:pb-10">
+      <header className="sticky top-0 z-40 h-14 bg-[#070a12]/90 backdrop-blur-md border-b border-slate-800/80">
+        <div className="max-w-7xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-8">
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              onClick={() => setSidebarOpen(true)}
+              aria-label="Open player drawer"
+              className="min-h-[40px] min-w-[40px] rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300 cursor-pointer"
+            >
+              <Menu className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => setActiveTab('games')}
+              className="font-display font-extrabold text-lg tracking-tight text-white whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              FR Redee
+            </button>
+          </div>
+
+          <nav className="hidden md:flex items-center gap-7 text-sm font-medium">
+            {[
+              { id: 'games' as const, label: lang === 'hi' ? '16 गेम्स' : 'Games' },
+              { id: 'tasks' as const, label: lang === 'hi' ? 'डेली टास्क' : 'Tasks' },
+              { id: 'redeem' as const, label: lang === 'hi' ? 'रिडीम स्टोर' : 'Redeem' },
+              { id: 'history' as const, label: lang === 'hi' ? 'इतिहास' : 'History' },
+            ].map((item) => (
+              <button
+                key={item.id}
+                onClick={() => setActiveTab(item.id)}
+                className={`py-1 whitespace-nowrap shrink-0 transition-colors cursor-pointer border-b-2 ${
+                  activeTab === item.id
+                    ? 'text-amber-400 border-amber-400'
+                    : 'text-slate-400 border-transparent hover:text-white'
+                }`}
+              >
+                {item.label}
+              </button>
+            ))}
+          </nav>
+
+          <button
+            onClick={() => setActiveTab('redeem')}
+            className="min-h-[40px] px-4 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs sm:text-sm flex items-center gap-2 whitespace-nowrap shrink-0 tabular-nums cursor-pointer transition-colors"
+          >
+            <Coins className="w-4 h-4" />
+            <span>{player ? player.coins : '...'} Coins</span>
+          </button>
+        </div>
+      </header>
+
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-6 sm:pt-8 space-y-8">
+        {syncError && (
+          <div className="p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+            {syncError}
+          </div>
+        )}
+
+        {loading && !player ? (
+          <div className="py-24 text-center text-sm text-slate-400">
+            Syncing your FR Redee player wallet...
+          </div>
+        ) : (
+          <>
+            {activeTab === 'games' && (
+              <div className="space-y-8">
+                <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                  <div className="lg:col-span-7 rounded-2xl bg-[#0e1526] border border-slate-800/90 p-6 sm:p-8 flex flex-col justify-between gap-6">
+                    <div className="space-y-3">
+                      <p className="text-xs font-medium text-amber-400 tracking-wide">
+                        {lang === 'hi'
+                          ? 'ऑनलाइन सिंक · 16 यूनिक आर्केड गेम्स'
+                          : 'Online Sync · 16 Playable Arcade Games'}
+                      </p>
+                      <h1 className="font-display font-extrabold text-3xl sm:text-4xl text-white leading-tight [text-wrap:balance]">
+                        {lang === 'hi'
+                          ? '16 मज़ेदार गेम खेलें और असली वाउचर रिडीम करें'
+                          : 'Play 16 Skill & Luck Games. Redeem Real Digital Vouchers.'}
+                      </h1>
+                      <p className="text-sm sm:text-base text-slate-400 max-w-xl leading-relaxed">
+                        {lang === 'hi'
+                          ? 'हर गेम राउंड में टास्क कॉइन कमाएं, डेली स्ट्रीक बढ़ाएं और रिडीम स्टोर से तुरंत वाउचर कोड प्राप्त करें।'
+                          : 'Earn Task Coins across Spin Wheel, 2048, Mines, Brick Smash, and more. Every coin syncs live to your Player ID.'}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                      <button
+                        onClick={() => setActiveGame(GAMES_CATALOG[0])}
+                        className="min-h-[46px] px-6 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        <Play className="w-4 h-4 fill-current" />
+                        {lang === 'hi' ? 'लकी स्पिन खेलें' : 'Play Lucky Spin'}
+                      </button>
+                      <button
+                        onClick={() => setActiveTab('tasks')}
+                        className="min-h-[46px] px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-sm whitespace-nowrap cursor-pointer transition-colors"
+                      >
+                        {lang === 'hi' ? 'डेली टास्क देखें' : 'View Daily Tasks'}
+                      </button>
+                      {adMobConfig.enabled && (
+                        <button
+                          onClick={() => setAdModalOpen(true)}
+                          className="min-h-[46px] px-5 py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-300 font-bold text-sm flex items-center gap-2 whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <Tv className="w-4 h-4" />
+                          {lang === 'hi'
+                            ? `ऐड देखें (+${adMobConfig.rewardCoins} कॉइन)`
+                            : `Watch Ad (+${adMobConfig.rewardCoins} Coins)`}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-5 rounded-2xl border border-slate-800/90 overflow-hidden bg-gradient-to-br from-slate-900 to-slate-950 relative min-h-[220px]">
+                    <img
+                      src="/src/assets/images/arcade_hero_banner_1796270931354.jpg"
+                      alt="FR Redee golden arcade tokens and gaming desk"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover lg:h-full"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-[#070a12]/90 via-[#070a12]/25 to-transparent flex items-end p-5">
+                      <div className="text-xs text-slate-200">
+                        Player <span className="font-mono font-bold text-amber-300">{player?.id}</span> ·{' '}
+                        {player?.streak ?? 1} Day Streak
+                      </div>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  {[
+                    {
+                      label: lang === 'hi' ? 'वर्तमान कॉइन' : 'Task Coins',
+                      value: String(player?.coins ?? 0),
+                      sub: lang === 'hi' ? 'तुरंत रिडीम के लिए तैयार' : 'Ready to redeem',
+                    },
+                    {
+                      label: lang === 'hi' ? 'कुल कमाए कॉइन' : 'Lifetime Earned',
+                      value: String(player?.totalEarned ?? 0),
+                      sub: `Games today: ${player?.dailyGameCoinsEarned ?? 0}/60 coins`,
+                    },
+                    {
+                      label: lang === 'hi' ? 'खेले गए गेम्स' : 'Games Played',
+                      value: String(player?.gamesPlayed ?? 0),
+                      sub: `${player?.dailyGamesWon ?? 0} wins today · ${player?.gamesWon ?? 0} total`,
+                    },
+                    {
+                      label: lang === 'hi' ? 'रिडीम किए वाउचर' : 'Vouchers Issued',
+                      value: String(player?.redeemHistory.length ?? 0),
+                      sub: `${player?.streak ?? 1} day check-in streak`,
+                    },
+                  ].map((stat) => (
+                    <div
+                      key={stat.label}
+                      className="rounded-2xl bg-[#0e1526] border border-slate-800/80 p-4 sm:p-5 space-y-1"
+                    >
+                      <div className="text-xs text-slate-400">{stat.label}</div>
+                      <div className="font-display font-extrabold text-2xl text-white tabular-nums">
+                        {stat.value}
+                      </div>
+                      <div className="text-xs text-slate-500 tabular-nums">{stat.sub}</div>
+                    </div>
+                  ))}
+                </section>
+
+                {adMobConfig.enabled && adMobConfig.adsenseSlotId && (
+                  <GoogleAdUnit
+                    client={adMobConfig.adsenseClientId}
+                    slot={adMobConfig.adsenseSlotId}
+                  />
+                )}
+
+                <section className="space-y-5">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto">
+                      {(['All', 'Luck', 'Puzzle', 'Arcade', 'Strategy'] as GameCategory[]).map((cat) => (
+                        <button
+                          key={cat}
+                          onClick={() => setGameCategory(cat)}
+                          className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            gameCategory === cat
+                              ? 'bg-amber-500 text-slate-950'
+                              : 'text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="relative w-full sm:w-64">
+                      <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder={lang === 'hi' ? '16 गेम्स में खोजें...' : 'Search 16 games...'}
+                        className="w-full min-h-[42px] pl-10 pr-4 rounded-xl bg-slate-900 border border-slate-800 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-amber-400"
+                      />
+                    </div>
+                  </div>
+
+                  {filteredGames.length === 0 ? (
+                    <div className="py-12 text-center text-sm text-slate-400 border border-slate-800 rounded-2xl">
+                      No games match "{searchQuery}".
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                      {filteredGames.map((game, idx) => {
+                        const stat = player?.gameStats[game.id];
+                        return (
+                          <article
+                            key={game.id}
+                            className="rounded-2xl bg-[#0e1526] border border-slate-800/90 hover:border-slate-700 p-5 flex flex-col justify-between gap-4 transition-colors"
+                          >
+                            <div className="space-y-2.5">
+                              <div className="flex items-center justify-between text-xs text-slate-400 tabular-nums">
+                                <span>
+                                  {String(idx + 1).padStart(2, '0')} · {game.category}
+                                </span>
+                                <span className="text-amber-400 font-semibold">
+                                  +{game.maxReward} max
+                                </span>
+                              </div>
+                              <h3 className="font-display font-bold text-base text-white">
+                                {lang === 'hi' ? game.titleHi : game.title}
+                              </h3>
+                              <p className="text-xs text-slate-400 leading-relaxed line-clamp-2">
+                                {lang === 'hi' ? game.summaryHi : game.summary}
+                              </p>
+                            </div>
+
+                            <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-3">
+                              <span className="text-[11px] text-slate-500 tabular-nums">
+                                {stat ? `${stat.plays} plays` : game.controlsHint}
+                              </span>
+                              <button
+                                onClick={() => setActiveGame(game)}
+                                className="min-h-[40px] px-4 py-1.5 rounded-lg bg-slate-800 hover:bg-amber-500 hover:text-slate-950 text-white text-xs font-bold whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                              >
+                                {lang === 'hi' ? 'खेलें' : 'Play'}
+                              </button>
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {activeTab === 'tasks' && (
+              <div className="space-y-8 max-w-4xl">
+                <div className="space-y-2">
+                  <h2 className="font-display font-extrabold text-2xl sm:text-3xl text-white">
+                    {lang === 'hi' ? 'डेली टास्क और प्रोमो कोड' : 'Daily Tasks & Promo Bonuses'}
+                  </h2>
+                  <p className="text-sm text-slate-400">
+                    {lang === 'hi'
+                      ? 'रोज़ाना टास्क पूरे करें और अतिरिक्त कॉइन क्लेम करें।'
+                      : 'Complete gameplay milestones today and claim verified coin bonuses.'}
+                  </p>
+                </div>
+
+                {taskFeedback && (
+                  <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200">
+                    {taskFeedback}
+                  </div>
+                )}
+
+                <div className="divide-y divide-slate-800 rounded-2xl bg-[#0e1526] border border-slate-800 overflow-hidden">
+                  {DAILY_TASKS.map((task) => {
+                    const claimed = player?.completedDailyTasks[task.id] === today;
+                    const prog = getTaskProgress(task.id);
+                    const pct = Math.min(100, Math.round((prog.current / prog.target) * 100));
+
+                    return (
+                      <div
+                        key={task.id}
+                        className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                      >
+                        <div className="space-y-1.5 flex-1">
+                          <div className="flex items-center gap-3 text-xs text-slate-400 tabular-nums">
+                            <span className="text-amber-400 font-bold">+{task.reward} Coins</span>
+                            <span>·</span>
+                            <span>
+                              Progress: {prog.current}/{prog.target}
+                            </span>
+                          </div>
+                          <h3 className="font-display font-bold text-base text-white">
+                            {lang === 'hi' ? task.titleHi : task.title}
+                          </h3>
+                          <p className="text-xs text-slate-400">
+                            {lang === 'hi' ? task.descriptionHi : task.description}
+                          </p>
+                          <div className="w-full max-w-xs h-1.5 rounded-full bg-slate-800 overflow-hidden mt-2">
+                            <div
+                              className="h-full bg-amber-500 transition-all"
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <button
+                          onClick={() => handleClaimTask(task.id)}
+                          disabled={claimed || !prog.eligible}
+                          className={`min-h-[44px] px-5 py-2 rounded-xl text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                            claimed
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 cursor-default'
+                              : prog.eligible
+                              ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                              : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                          }`}
+                        >
+                          {claimed
+                            ? lang === 'hi'
+                              ? 'क्लेम हो गया'
+                              : 'Claimed'
+                            : prog.eligible
+                            ? lang === 'hi'
+                              ? `क्लेम (+${task.reward})`
+                              : `Claim +${task.reward}`
+                            : lang === 'hi'
+                            ? 'प्रगति में'
+                            : 'In Progress'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {adMobConfig.enabled && (
+                  <section className="rounded-2xl bg-[#0e1526] border border-emerald-500/30 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="text-xs font-semibold text-emerald-400">
+                        Google AdMob Rewarded · +{adMobConfig.rewardCoins} Coins
+                      </div>
+                      <h3 className="font-display font-bold text-base text-white">
+                        {lang === 'hi'
+                          ? `विज्ञापन देखें और तुरंत +${adMobConfig.rewardCoins} कॉइन पाएं`
+                          : `Watch Sponsored Ad for +${adMobConfig.rewardCoins} Task Coins`}
+                      </h3>
+                      <p className="text-xs text-slate-400 tabular-nums">
+                        Today: {player?.dailyAdsCount ?? 0}/{adMobConfig.dailyLimit} ads watched
+                      </p>
+                    </div>
+                    <button
+                      onClick={() => setAdModalOpen(true)}
+                      disabled={(player?.dailyAdsCount ?? 0) >= adMobConfig.dailyLimit}
+                      className="min-h-[44px] px-5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 font-bold text-xs flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                    >
+                      <Tv className="w-4 h-4" />
+                      {(player?.dailyAdsCount ?? 0) >= adMobConfig.dailyLimit
+                        ? 'Daily Limit Reached'
+                        : lang === 'hi'
+                        ? `ऐड देखें (+${adMobConfig.rewardCoins})`
+                        : `Watch Ad (+${adMobConfig.rewardCoins})`}
+                    </button>
+                  </section>
+                )}
+
+                <section className="rounded-2xl bg-[#0e1526] border border-slate-800 p-6 space-y-4">
+                  <div className="flex items-center gap-2.5">
+                    <Gift className="w-5 h-5 text-amber-400" />
+                    <h3 className="font-display font-bold text-lg text-white">
+                      {lang === 'hi' ? 'प्रोमो कोड रिडीम करें' : 'Redeem Promo Code'}
+                    </h3>
+                  </div>
+                  <form onSubmit={handleInlinePromo} className="flex flex-col sm:flex-row gap-3">
+                    <input
+                      type="text"
+                      value={promoInput}
+                      onChange={(e) => setPromoInput(e.target.value)}
+                      placeholder={lang === 'hi' ? 'प्रोमो कोड लिखें (जैसे FR20)...' : 'Enter promo code (e.g. FR20)...'}
+                      className="flex-1 min-h-[46px] px-4 rounded-xl bg-slate-950 border border-slate-800 text-sm text-white uppercase font-mono focus:outline-none focus:border-amber-400"
+                    />
+                    <button
+                      type="submit"
+                      className="min-h-[46px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm whitespace-nowrap cursor-pointer"
+                    >
+                      {lang === 'hi' ? 'कोड लागू करें' : 'Apply Code'}
+                    </button>
+                  </form>
+                  {promoMessage && (
+                    <p className={`text-xs ${promoMessage.ok ? 'text-emerald-400' : 'text-rose-400'}`}>
+                      {promoMessage.text}
+                    </p>
+                  )}
+                  <div className="text-xs text-slate-400">
+                    Active codes:{' '}
+                    {PROMO_HINTS.map((p) => (
+                      <button
+                        key={p.code}
+                        type="button"
+                        onClick={() => setPromoInput(p.code)}
+                        className="font-mono text-amber-300 hover:underline mr-3 cursor-pointer"
+                      >
+                        {p.code} (+{p.bonus})
+                      </button>
+                    ))}
+                  </div>
+                </section>
+              </div>
+            )}
+
+            {activeTab === 'redeem' && (
+              <div className="space-y-8">
+                <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                  <div className="lg:col-span-7 rounded-2xl bg-[#0e1526] border border-slate-800 p-6 sm:p-8 flex flex-col justify-between gap-4">
+                    <div className="space-y-2">
+                      <p className="text-xs font-medium text-amber-400">
+                        Online Redeem Store · Instant Voucher Issuance
+                      </p>
+                      <h2 className="font-display font-extrabold text-2xl sm:text-3xl text-white [text-wrap:balance]">
+                        {lang === 'hi'
+                          ? 'अपने टास्क कॉइन को डिजिटल गिफ्ट वाउचर में बदलें'
+                          : 'Convert Task Coins into Digital Gift Cards & Credits'}
+                      </h2>
+                      <p className="text-sm text-slate-400 max-w-xl">
+                        {lang === 'hi'
+                          ? 'सभी रिडेम्पशन आपके प्लेयर ID से तुरंत वेरिफाई होकर डिजिटल कोड जारी करते हैं।'
+                          : 'Every redemption verifies your live server balance and issues an instant digital code stored in your History.'}
+                      </p>
+                    </div>
+                    <div className="text-sm text-slate-300 tabular-nums">
+                      Available Balance:{' '}
+                      <strong className="font-mono text-amber-400 text-lg">{player?.coins ?? 0} Coins</strong>
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-5 rounded-2xl border border-slate-800 overflow-hidden bg-slate-900 min-h-[190px]">
+                    <img
+                      src="/src/assets/images/redeem_vault_showcase_1796270930829.jpg"
+                      alt="Matte digital gift card and gold reward coins"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover lg:h-full"
+                    />
+                  </div>
+                </section>
+
+                <div className="flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-xl w-fit overflow-x-auto">
+                  {['All', 'Gift Cards', 'UPI & Cash', 'Game Credits'].map((cat) => (
+                    <button
+                      key={cat}
+                      onClick={() => setRedeemCategory(cat)}
+                      className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                        redeemCategory === cat
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  {filteredRedeem.map((item) => {
+                    const affordable = (player?.coins ?? 0) >= item.cost;
+                    return (
+                      <article
+                        key={item.id}
+                        className="rounded-2xl bg-[#0e1526] border border-slate-800/90 p-5 flex flex-col justify-between gap-5"
+                      >
+                        <div className="space-y-2">
+                          <div className="text-xs text-slate-400">
+                            {item.category} · {item.provider}
+                          </div>
+                          <h3 className="font-display font-bold text-base text-white">
+                            {lang === 'hi' ? item.titleHi : item.title}
+                          </h3>
+                          <div className="font-display font-extrabold text-xl text-amber-400">
+                            {item.denomination}
+                          </div>
+                        </div>
+
+                        <div className="pt-3 border-t border-slate-800/80 flex items-center justify-between gap-3">
+                          <span className="font-mono text-xs font-bold text-slate-200 tabular-nums">
+                            {item.cost} Coins
+                          </span>
+                          <button
+                            onClick={() => setSelectedRedeem(item)}
+                            className={`min-h-[40px] px-4 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                              affordable
+                                ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                                : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                            }`}
+                          >
+                            Redeem
+                            <ArrowUpRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {activeTab === 'history' && (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
+                <section className="lg:col-span-6 space-y-4">
+                  <h2 className="font-display font-bold text-xl text-white">
+                    {lang === 'hi' ? 'जारी किए गए रिडीम वाउचर' : 'Issued Redeem Vouchers'}
+                  </h2>
+                  {!player?.redeemHistory.length ? (
+                    <div className="rounded-2xl bg-[#0e1526] border border-slate-800 p-8 text-center space-y-3">
+                      <p className="text-sm text-slate-400">
+                        {lang === 'hi'
+                          ? 'अभी तक कोई वाउचर रिडीम नहीं किया गया है।'
+                          : 'No vouchers redeemed yet. Earn coins across the 16 games to unlock rewards.'}
+                      </p>
+                      <button
+                        onClick={() => setActiveTab('redeem')}
+                        className="min-h-[42px] px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+                      >
+                        Browse Redeem Store
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {player.redeemHistory.map((rec) => (
+                        <div
+                          key={rec.id}
+                          className="rounded-2xl bg-[#0e1526] border border-slate-800 p-4 space-y-2.5"
+                        >
+                          <div className="flex items-center justify-between text-xs text-slate-400 tabular-nums">
+                            <span>{rec.id} · {rec.status}</span>
+                            <span className="text-rose-400 font-mono">-{rec.cost} Coins</span>
+                          </div>
+                          <div className="font-display font-bold text-sm text-white">
+                            {rec.rewardTitle}
+                          </div>
+                          <div className="flex items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                            <code className="font-mono text-xs text-amber-300 truncate">
+                              {rec.voucherCode}
+                            </code>
+                            <button
+                              onClick={() => copyCode(rec.voucherCode)}
+                              className="min-h-[34px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-white flex items-center gap-1 shrink-0 cursor-pointer"
+                            >
+                              {copiedVoucher === rec.voucherCode ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                              {copiedVoucher === rec.voucherCode ? 'Copied' : 'Copy'}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+
+                <section className="lg:col-span-6 space-y-4">
+                  <h2 className="font-display font-bold text-xl text-white">
+                    {lang === 'hi' ? 'कॉइन गतिविधि लॉग' : 'Coin Activity Ledger'}
+                  </h2>
+                  <div className="rounded-2xl bg-[#0e1526] border border-slate-800 divide-y divide-slate-800/80">
+                    {(player?.activity || []).slice(0, 20).map((act) => (
+                      <div key={act.id} className="px-4 py-3.5 flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium text-white truncate">{act.title}</div>
+                          <div className="text-xs text-slate-500 tabular-nums">
+                            {new Date(act.timestamp).toLocaleString()}
+                          </div>
+                        </div>
+                        <span
+                          className={`font-mono font-bold text-sm tabular-nums shrink-0 ${
+                            act.delta >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {act.delta >= 0 ? `+${act.delta}` : act.delta}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </div>
+            )}
+          </>
+        )}
+      </main>
+
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-[#070a12]/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-4">
+        {[
+          { id: 'games' as const, label: 'Games', icon: Gamepad2 },
+          { id: 'tasks' as const, label: 'Tasks', icon: ListChecks },
+          { id: 'redeem' as const, label: 'Redeem', icon: ShoppingBag },
+          { id: 'history' as const, label: 'History', icon: History },
+        ].map((tab) => {
+          const Icon = tab.icon;
+          const active = activeTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              onClick={() => setActiveTab(tab.id)}
+              className={`flex flex-col items-center justify-center gap-0.5 cursor-pointer ${
+                active ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            >
+              <Icon className="w-4 h-4" />
+              <span className="text-[10px] font-medium">{tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <GameArenaModal
+        game={activeGame}
+        lang={lang}
+        playerCoins={player?.coins ?? 0}
+        gameStat={activeGame ? player?.gameStats[activeGame.id] : undefined}
+        onClose={() => setActiveGame(null)}
+        onRecordReward={handleRecordReward}
+      />
+
+      <RedeemModal
+        item={selectedRedeem}
+        lang={lang}
+        playerCoins={player?.coins ?? 0}
+        onClose={() => setSelectedRedeem(null)}
+        onConfirmRedeem={handleConfirmRedeem}
+      />
+
+      <ProfileSidebar
+        open={sidebarOpen}
+        onClose={() => setSidebarOpen(false)}
+        player={player}
+        lang={lang}
+        onToggleLang={() => setLang((l) => (l === 'en' ? 'hi' : 'en'))}
+        leaderboard={leaderboard}
+        onClaimCheckIn={() => handleClaimTask('t1')}
+        onRedeemPromo={handleRedeemPromo}
+        onRenamePlayer={handleRenamePlayer}
+        onSwitchPlayerId={handleSwitchPlayerId}
+        onOpenAdmin={() => setAdminOpen(true)}
+        cloudUserEmail={cloudUser?.email}
+        cloudSyncBusy={cloudSyncBusy}
+        onGoogleSignIn={handleGoogleSignIn}
+        onGoogleSignOut={handleGoogleSignOut}
+      />
+
+      <AdminPanelModal
+        open={adminOpen}
+        lang={lang}
+        onClose={() => setAdminOpen(false)}
+        onDataUpdated={() => fetchPlayerAndLeaderboard(playerId)}
+      />
+
+      <AdMobRewardModal
+        open={adModalOpen}
+        lang={lang}
+        config={adMobConfig}
+        adsWatchedToday={player?.dailyAdsCount ?? 0}
+        onClose={() => setAdModalOpen(false)}
+        onClaimAdReward={handleClaimAdReward}
+      />
+    </div>
+  );
+}

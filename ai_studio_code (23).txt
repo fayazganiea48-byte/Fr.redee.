@@ -1,0 +1,992 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  X,
+  ShieldCheck,
+  Send,
+  Ticket,
+  Users,
+  Tv,
+  Copy,
+  Check,
+  LogOut,
+  Plus,
+} from 'lucide-react';
+import { AdMobConfig, AdminRedeemRequestItem, CustomPromoEntry, GoogleAdProvider } from '../types';
+import {
+  auth,
+  fulfillCloudRedeem,
+  loadCloudAdminRedeemRequests,
+  saveCloudAdMobConfig,
+  saveCloudPromoCode,
+} from '../firebase';
+
+interface AdminPanelModalProps {
+  open: boolean;
+  lang: 'en' | 'hi';
+  onClose: () => void;
+  onDataUpdated: () => void;
+}
+
+interface AdminPlayerRow {
+  id: string;
+  name: string;
+  coins: number;
+  totalEarned: number;
+  gamesPlayed: number;
+}
+
+type AdminTab = 'requests' | 'issue' | 'players' | 'admob';
+
+export const AdminPanelModal: React.FC<AdminPanelModalProps> = ({
+  open,
+  lang,
+  onClose,
+  onDataUpdated,
+}) => {
+  // Token kept strictly in React memory (never persisted to localStorage)
+  const [token, setToken] = useState<string | null>(null);
+  const [configured, setConfigured] = useState<boolean | null>(null);
+  const [passcodeInput, setPasscodeInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const [tab, setTab] = useState<AdminTab>('requests');
+  const [requests, setRequests] = useState<AdminRedeemRequestItem[]>([]);
+  const [players, setPlayers] = useState<AdminPlayerRow[]>([]);
+  const [customCodes, setCustomCodes] = useState<CustomPromoEntry[]>([]);
+  const [adMobConfig, setAdMobConfig] = useState<AdMobConfig>({
+    enabled: true,
+    provider: 'ima_vast',
+    appId: 'ca-app-pub-9467407353197845~3715808636',
+    rewardedUnitId: 'ca-app-pub-9467407353197845/7120489149',
+    adsenseClientId: 'ca-pub-9467407353197845',
+    adsenseSlotId: '',
+    gptAdUnitPath: '',
+    vastTagUrl:
+      'https://pubads.g.doubleclick.net/gampad/ads?iu=/21775744923/external/single_ad_samples&sz=640x480&cust_params=sample_ct%3Dlinear&ciu_szs=300x250%2C728x90&gdfp_req=1&output=vast&unviewed_position_start=1&env=vp&impl=s&correlator=',
+    rewardCoins: 50,
+    dailyLimit: 2,
+  });
+
+  // Fulfill request inline map
+  const [draftCodes, setDraftCodes] = useState<Record<string, string>>({});
+  const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+
+  // Direct voucher form
+  const [directPlayerId, setDirectPlayerId] = useState('');
+  const [directTitle, setDirectTitle] = useState('Google Play ₹10 Redeem Code');
+  const [directCode, setDirectCode] = useState('');
+
+  // Claimable promo code form
+  const [newPromoCode, setNewPromoCode] = useState('');
+  const [newPromoCoins, setNewPromoCoins] = useState('50');
+  const [newPromoMaxUses, setNewPromoMaxUses] = useState('1');
+  const [newPromoNote, setNewPromoNote] = useState('');
+
+  // Adjust player coins
+  const [adjustDelta, setAdjustDelta] = useState<Record<string, string>>({});
+
+  const checkStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/admin/status');
+      if (res.ok) {
+        const data = await res.json();
+        setConfigured(Boolean(data.configured));
+      }
+    } catch {
+      setConfigured(true);
+    }
+  }, []);
+
+  const fetchOverview = useCallback(async (authToken: string) => {
+    const res = await fetch('/api/admin/overview', {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (res.status === 401) {
+      setToken(null);
+      return;
+    }
+    if (res.ok) {
+      const data = await res.json();
+      const serverReqs: (AdminRedeemRequestItem & { uid?: string })[] = data.requests || [];
+      let mergedReqs = serverReqs;
+
+      if (auth.currentUser?.emailVerified && auth.currentUser.email === 'fayazganiea48@gmail.com') {
+        const cloudReqs = await loadCloudAdminRedeemRequests();
+        const byId = new Map<string, AdminRedeemRequestItem & { uid?: string }>();
+        for (const r of [...serverReqs, ...cloudReqs]) {
+          const prev = byId.get(r.id);
+          if (!prev || (prev.status === 'Pending Admin' && r.status === 'Verified & Issued')) {
+            byId.set(r.id, r);
+          }
+        }
+        mergedReqs = Array.from(byId.values()).sort((a, b) =>
+          b.createdAt.localeCompare(a.createdAt)
+        );
+      }
+
+      setRequests(mergedReqs);
+      setPlayers(data.players || []);
+      setCustomCodes(data.customCodes || []);
+      if (data.adMobConfig) setAdMobConfig(data.adMobConfig);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      checkStatus();
+      if (token) fetchOverview(token);
+    }
+  }, [open, token, checkStatus, fetchOverview]);
+
+  if (!open) return null;
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passcodeInput.trim() || authLoading) return;
+    setAuthLoading(true);
+    setAuthError(null);
+    try {
+      const endpoint = configured === false ? '/api/admin/bootstrap' : '/api/admin/login';
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: passcodeInput }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setAuthError(data.error || 'Authentication failed.');
+      } else {
+        setToken(data.token);
+        setConfigured(true);
+        setPasscodeInput('');
+        await fetchOverview(data.token);
+      }
+    } catch {
+      setAuthError('Server unreachable.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
+
+  const copyText = (val: string) => {
+    navigator.clipboard?.writeText(val).catch(() => {});
+    setCopiedCode(val);
+    setTimeout(() => setCopiedCode(null), 1600);
+  };
+
+  const handleFulfillRequest = async (reqItem: AdminRedeemRequestItem & { uid?: string }) => {
+    if (!token) return;
+    const code = (draftCodes[reqItem.id] || '').trim();
+    const res = await fetch('/api/admin/fulfill-redeem', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        playerId: reqItem.playerId,
+        txnId: reqItem.id,
+        voucherCode: code,
+      }),
+    });
+    let finalVoucher = code;
+    if (res.ok) {
+      const data = await res.json();
+      finalVoucher = data.record.voucherCode;
+      setStatusBanner(`Issued ${finalVoucher} to ${reqItem.playerId}`);
+    }
+    if (
+      auth.currentUser?.emailVerified &&
+      auth.currentUser.email === 'fayazganiea48@gmail.com' &&
+      finalVoucher
+    ) {
+      try {
+        await fulfillCloudRedeem(reqItem.uid || '', reqItem.id, finalVoucher);
+        if (!res.ok) {
+          setStatusBanner(`Issued ${finalVoucher} to ${reqItem.playerId} (Cloud)`);
+        }
+      } catch {
+        // ignore if request only existed on server
+      }
+    }
+    await fetchOverview(token);
+    onDataUpdated();
+  };
+
+  const handleIssueDirect = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !directPlayerId.trim()) return;
+    const res = await fetch('/api/admin/issue-direct-voucher', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        targetPlayerId: directPlayerId.trim(),
+        title: directTitle.trim(),
+        voucherCode: directCode.trim(),
+      }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      setStatusBanner(`Sent voucher ${data.record.voucherCode} directly to ${data.playerId}`);
+      setDirectCode('');
+      await fetchOverview(token);
+      onDataUpdated();
+    } else {
+      setStatusBanner(data.error || 'Failed to send voucher.');
+    }
+  };
+
+  const handleCreatePromo = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    const res = await fetch('/api/admin/create-code', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        code: newPromoCode.trim(),
+        coins: Number(newPromoCoins) || 50,
+        maxUses: Number(newPromoMaxUses) || 1,
+        note: newPromoNote.trim(),
+      }),
+    });
+    const data = await res.json();
+    if (res.ok) {
+      if (auth.currentUser?.emailVerified && auth.currentUser.email === 'fayazganiea48@gmail.com') {
+        try {
+          await saveCloudPromoCode(data.entry);
+        } catch {
+          // non-blocking cloud mirror
+        }
+      }
+      setStatusBanner(`Created code ${data.entry.code} (+${data.entry.coins} Coins)`);
+      setNewPromoCode('');
+      setNewPromoNote('');
+      await fetchOverview(token);
+    }
+  };
+
+  const handleAdjustCoins = async (pid: string, explicitDelta?: number) => {
+    if (!token) return;
+    const delta = explicitDelta ?? Number(adjustDelta[pid] || 0);
+    if (!delta) return;
+    const res = await fetch('/api/admin/adjust-coins', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ playerId: pid, delta }),
+    });
+    if (res.ok) {
+      setStatusBanner(`Updated ${pid} coins (${delta > 0 ? `+${delta}` : delta})`);
+      await fetchOverview(token);
+      onDataUpdated();
+    }
+  };
+
+  const handleSaveAdMob = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token) return;
+    const res = await fetch('/api/admin/admob-config', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(adMobConfig),
+    });
+    if (res.ok) {
+      if (auth.currentUser?.emailVerified && auth.currentUser.email === 'fayazganiea48@gmail.com') {
+        try {
+          await saveCloudAdMobConfig(adMobConfig);
+        } catch {
+          // non-blocking cloud mirror
+        }
+      }
+      setStatusBanner('Google AdMob settings saved and synced.');
+      onDataUpdated();
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-sm">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Admin Panel"
+        className="w-full max-w-3xl rounded-2xl bg-[#0b1120] border border-slate-800 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-4 border-b border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <ShieldCheck className="w-5 h-5 text-amber-400" />
+            <div>
+              <h2 className="font-display font-bold text-base sm:text-lg text-white">
+                {lang === 'hi' ? 'एडमिन पैनल · रिडीम कंट्रोल' : 'Admin Panel · Redeem & AdMob Control'}
+              </h2>
+              <p className="text-xs text-slate-400">
+                {token ? 'Unlocked · Server Verified Session' : 'Protected Administration'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {token && (
+              <button
+                onClick={() => setToken(null)}
+                title="Lock Admin Panel"
+                className="min-h-[38px] px-3 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-xs text-slate-300 flex items-center gap-1.5 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                Lock
+              </button>
+            )}
+            <button
+              onClick={onClose}
+              aria-label="Close admin panel"
+              className="min-h-[38px] min-w-[38px] rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 flex items-center justify-center text-slate-300 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Auth Gate or Dashboard */}
+        {!token ? (
+          <form onSubmit={handleAuthSubmit} className="p-6 sm:p-8 max-w-md mx-auto w-full space-y-4">
+            <div className="space-y-1.5 text-center">
+              <h3 className="font-display font-bold text-lg text-white">
+                {configured === false
+                  ? lang === 'hi'
+                    ? 'प्रथम-बार एडमिन पासकोड सेट करें'
+                    : 'Set Admin Panel Passcode'
+                  : lang === 'hi'
+                  ? 'एडमिन कोड दर्ज करें'
+                  : 'Enter Admin Passcode'}
+              </h3>
+              <p className="text-xs text-slate-400">
+                {configured === false
+                  ? lang === 'hi'
+                    ? 'पहली बार अपना एडमिन कोड (जैसे furkan Fayaz) सेट करें। यह सर्वर पर सुरक्षित हैश के रूप में सेव होगा।'
+                    : 'Claim your admin access by setting your passcode once on the server.'
+                  : lang === 'hi'
+                  ? 'रिडीम कोड जारी करने और AdMob सेटिंग्स खोलने के लिए एडमिन कोड डालें।'
+                  : 'Verify your passcode on the server to manage redeem codes and AdMob settings.'}
+              </p>
+            </div>
+
+            <input
+              type="password"
+              value={passcodeInput}
+              onChange={(e) => setPasscodeInput(e.target.value)}
+              placeholder={lang === 'hi' ? 'एडमिन कोड दर्ज करें...' : 'Enter admin passcode...'}
+              autoFocus
+              className="w-full min-h-[46px] px-4 rounded-xl bg-slate-950 border border-slate-700 text-sm text-white focus:outline-none focus:border-amber-400"
+            />
+
+            {authError && <p className="text-xs text-rose-400 text-center">{authError}</p>}
+
+            <button
+              type="submit"
+              disabled={authLoading}
+              className="w-full min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer transition-colors"
+            >
+              {authLoading
+                ? 'Verifying...'
+                : configured === false
+                ? lang === 'hi'
+                  ? 'पासकोड सेट करें और खोलें'
+                  : 'Save & Unlock Admin Panel'
+                : lang === 'hi'
+                ? 'एडमिन पैनल खोलें'
+                : 'Unlock Admin Panel'}
+            </button>
+          </form>
+        ) : (
+          <div className="flex-1 flex flex-col overflow-hidden">
+            {/* Admin Tabs */}
+            <div className="px-5 pt-3 pb-2 border-b border-slate-800 flex items-center gap-2 overflow-x-auto">
+              {[
+                { id: 'requests' as const, label: `Redeem Requests (${requests.length})`, icon: Send },
+                { id: 'issue' as const, label: 'Give Redeem Code', icon: Ticket },
+                { id: 'players' as const, label: `Players (${players.length})`, icon: Users },
+                { id: 'admob' as const, label: 'Google AdMob (+50)', icon: Tv },
+              ].map((t) => {
+                const Icon = t.icon;
+                return (
+                  <button
+                    key={t.id}
+                    onClick={() => setTab(t.id)}
+                    className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      tab === t.id
+                        ? 'bg-amber-500 text-slate-950'
+                        : 'bg-slate-900 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {statusBanner && (
+              <div className="px-5 py-2.5 bg-emerald-500/10 border-b border-emerald-500/20 text-xs text-emerald-300">
+                {statusBanner}
+              </div>
+            )}
+
+            <div className="p-5 overflow-y-auto flex-1 space-y-5">
+              {/* TAB 1: REDEEM REQUESTS QUEUE */}
+              {tab === 'requests' && (
+                <div className="space-y-3">
+                  {requests.length === 0 ? (
+                    <p className="text-sm text-slate-400 text-center py-10">
+                      No redeem requests yet. When players redeem from the Store, their requests appear here.
+                    </p>
+                  ) : (
+                    requests.map((reqItem) => (
+                      <div
+                        key={reqItem.id}
+                        className="rounded-xl bg-slate-900/80 border border-slate-800 p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400 tabular-nums">
+                          <span>
+                            {reqItem.id} · <strong className="text-white">{reqItem.playerName}</strong> ({reqItem.playerId})
+                          </span>
+                          <span
+                            className={
+                              reqItem.status === 'Pending Admin'
+                                ? 'text-amber-400 font-semibold'
+                                : 'text-emerald-400 font-semibold'
+                            }
+                          >
+                            {reqItem.status}
+                          </span>
+                        </div>
+                        <div className="text-sm font-semibold text-white">
+                          {reqItem.rewardTitle} · Account: <span className="font-mono text-sky-300">{reqItem.accountInfo}</span>
+                        </div>
+
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            type="text"
+                            value={draftCodes[reqItem.id] ?? (reqItem.status === 'Verified & Issued' ? reqItem.voucherCode : '')}
+                            onChange={(e) =>
+                              setDraftCodes((prev) => ({ ...prev, [reqItem.id]: e.target.value }))
+                            }
+                            placeholder="Enter redeem code (leave blank to auto-generate)"
+                            className="flex-1 min-h-[40px] px-3 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-amber-400"
+                          />
+                          <button
+                            onClick={() => handleFulfillRequest(reqItem)}
+                            className="min-h-[40px] px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs whitespace-nowrap cursor-pointer"
+                          >
+                            {reqItem.status === 'Pending Admin' ? 'Deliver Code' : 'Update Code'}
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {/* TAB 2: ISSUE REDEEM CODE DIRECTLY OR PROMO */}
+              {tab === 'issue' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+                  {/* Direct to Player ID */}
+                  <form
+                    onSubmit={handleIssueDirect}
+                    className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-3"
+                  >
+                    <h3 className="font-display font-bold text-sm text-white">
+                      {lang === 'hi' ? 'प्लेयर ID को सीधा रिडीम कोड दें' : 'Send Voucher Directly to Player'}
+                    </h3>
+                    <input
+                      type="text"
+                      value={directPlayerId}
+                      onChange={(e) => setDirectPlayerId(e.target.value)}
+                      placeholder="Player ID (e.g. FR-XXXX-XXXX)"
+                      required
+                      className="w-full min-h-[40px] px-3 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono uppercase text-white"
+                    />
+                    <input
+                      type="text"
+                      value={directTitle}
+                      onChange={(e) => setDirectTitle(e.target.value)}
+                      placeholder="Reward Title (e.g. Google Play ₹10)"
+                      className="w-full min-h-[40px] px-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white"
+                    />
+                    <input
+                      type="text"
+                      value={directCode}
+                      onChange={(e) => setDirectCode(e.target.value)}
+                      placeholder="Redeem Code (blank = auto-generate)"
+                      className="w-full min-h-[40px] px-3 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                    />
+                    <button
+                      type="submit"
+                      className="w-full min-h-[42px] rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs cursor-pointer"
+                    >
+                      Send Redeem Code
+                    </button>
+                  </form>
+
+                  {/* Generate Shareable Coin Redeem Code */}
+                  <form
+                    onSubmit={handleCreatePromo}
+                    className="rounded-xl bg-slate-900/70 border border-slate-800 p-4 space-y-3"
+                  >
+                    <h3 className="font-display font-bold text-sm text-white">
+                      {lang === 'hi' ? 'नया शेयर करने योग्य रिडीम कोड बनाएं' : 'Create Claimable Redeem Code'}
+                    </h3>
+                    <input
+                      type="text"
+                      value={newPromoCode}
+                      onChange={(e) => setNewPromoCode(e.target.value)}
+                      placeholder="Custom Code (blank = auto-generate)"
+                      className="w-full min-h-[40px] px-3 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono uppercase text-white"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        min={5}
+                        max={5000}
+                        value={newPromoCoins}
+                        onChange={(e) => setNewPromoCoins(e.target.value)}
+                        placeholder="Coins"
+                        className="min-h-[40px] px-3 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        value={newPromoMaxUses}
+                        onChange={(e) => setNewPromoMaxUses(e.target.value)}
+                        placeholder="Max Uses"
+                        className="min-h-[40px] px-3 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      value={newPromoNote}
+                      onChange={(e) => setNewPromoNote(e.target.value)}
+                      placeholder="Recipient note (e.g. For Rahul)"
+                      className="w-full min-h-[40px] px-3 rounded-lg bg-slate-950 border border-slate-800 text-xs text-white"
+                    />
+                    <button
+                      type="submit"
+                      className="w-full min-h-[42px] rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Plus className="w-4 h-4" />
+                      Generate Code
+                    </button>
+                  </form>
+
+                  {/* List of Generated Codes */}
+                  {customCodes.length > 0 && (
+                    <div className="md:col-span-2 space-y-2">
+                      <h4 className="text-xs font-semibold text-slate-400">Generated Codes</h4>
+                      <div className="divide-y divide-slate-800 rounded-xl border border-slate-800 bg-slate-900/50">
+                        {customCodes.map((entry) => (
+                          <div key={entry.code} className="px-4 py-2.5 flex items-center justify-between gap-2 text-xs">
+                            <div className="min-w-0">
+                              <code className="font-mono font-bold text-amber-300">{entry.code}</code>
+                              <span className="text-slate-400 ml-2">
+                                +{entry.coins} Coins · Used {entry.usedBy.length}/{entry.maxUses}
+                                {entry.note ? ` · ${entry.note}` : ''}
+                              </span>
+                            </div>
+                            <button
+                              onClick={() => copyText(entry.code)}
+                              className="min-h-[32px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white flex items-center gap-1 shrink-0 cursor-pointer"
+                            >
+                              {copiedCode === entry.code ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                              Copy
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 3: PLAYERS LIST & COIN ADJUSTMENT */}
+              {tab === 'players' && (
+                <div className="space-y-2.5">
+                  {players.map((p) => (
+                    <div
+                      key={p.id}
+                      className="rounded-xl bg-slate-900/70 border border-slate-800 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="text-xs space-y-0.5 tabular-nums">
+                        <div className="font-bold text-white text-sm">
+                          {p.name} <span className="font-mono text-xs text-slate-400">({p.id})</span>
+                        </div>
+                        <div className="text-slate-400">
+                          Balance: <strong className="text-amber-400">{p.coins}</strong> · Earned: {p.totalEarned} · Games: {p.gamesPlayed}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          onClick={() => handleAdjustCoins(p.id, 50)}
+                          className="min-h-[36px] px-2.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-xs font-bold cursor-pointer"
+                        >
+                          +50
+                        </button>
+                        <input
+                          type="number"
+                          value={adjustDelta[p.id] || ''}
+                          onChange={(e) =>
+                            setAdjustDelta((prev) => ({ ...prev, [p.id]: e.target.value }))
+                          }
+                          placeholder="+/-"
+                          className="w-20 min-h-[36px] px-2 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                        />
+                        <button
+                          onClick={() => handleAdjustCoins(p.id)}
+                          className="min-h-[36px] px-3 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* TAB 4: GOOGLE ADMOB & WEB ADS CONFIGURATION */}
+              {tab === 'admob' && (
+                <form onSubmit={handleSaveAdMob} className="space-y-4 max-w-lg">
+                  {(() => {
+                    const isCustomVast =
+                      adMobConfig.provider === 'ima_vast' &&
+                      Boolean(adMobConfig.vastTagUrl) &&
+                      !adMobConfig.vastTagUrl.includes('21775744923/external/single_ad_samples');
+                    const hasAdMobLinked =
+                      adMobConfig.appId.startsWith('ca-app-pub-') &&
+                      adMobConfig.rewardedUnitId.startsWith('ca-app-pub-');
+                    const isOwnerWebConnected =
+                      (adMobConfig.provider === 'adsense_h5' && adMobConfig.adsenseClientId.startsWith('ca-pub-')) ||
+                      (adMobConfig.provider === 'gpt_rewarded' && Boolean(adMobConfig.gptAdUnitPath.trim())) ||
+                      (adMobConfig.provider === 'android_admob' && hasAdMobLinked) ||
+                      isCustomVast;
+
+                    return (
+                      <div
+                        className={`p-3.5 rounded-xl border text-xs space-y-1 ${
+                          isOwnerWebConnected || hasAdMobLinked
+                            ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                            : 'bg-amber-500/10 border-amber-500/30 text-amber-200'
+                        }`}
+                      >
+                        <div className="font-bold">
+                          {adMobConfig.provider === 'ima_vast'
+                            ? lang === 'hi'
+                              ? 'Google IMA 10s Video Ad Chalu Hai'
+                              : 'Google IMA 10s Video Ad Active'
+                            : hasAdMobLinked
+                            ? lang === 'hi'
+                              ? 'Aapka Google AdMob ID Connected Hai'
+                              : 'Your Google AdMob IDs Are Configured'
+                            : 'Demo Test Mode'}
+                        </div>
+                        <p className="text-[11px] opacity-90 font-mono">
+                          App: {adMobConfig.appId || 'Not set'} · Unit: {adMobConfig.rewardedUnitId || 'Not set'}
+                        </p>
+                        <p className="text-[11px] opacity-80">
+                          {adMobConfig.provider === 'ima_vast'
+                            ? lang === 'hi'
+                              ? 'Browser mein turant 10-second video ad chalega. Jab APK banayein to upar se Android AdMob SDK chunein.'
+                              : 'Plays the 10-second Google IMA video ad directly in web browsers. Switch to Android AdMob SDK when packaging your APK.'
+                            : isOwnerWebConnected
+                            ? 'Active provider uses your publisher/AdMob ID.'
+                            : lang === 'hi'
+                            ? 'Android APK wrapper mein aapka AdMob Unit ID seedha chalega.'
+                            : 'Android APK shells invoke your AdMob Unit ID directly.'}
+                        </p>
+                      </div>
+                    );
+                  })()}
+
+                  <div className="flex items-center justify-between p-3.5 rounded-xl bg-slate-900/70 border border-slate-800">
+                    <div>
+                      <div className="text-sm font-bold text-white">Enable Real Rewarded Ads</div>
+                      <div className="text-xs text-slate-400">
+                        Allow players to watch Google Ads for +{adMobConfig.rewardCoins} Coins
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={adMobConfig.enabled}
+                      onChange={(e) =>
+                        setAdMobConfig((c) => ({ ...c, enabled: e.target.checked }))
+                      }
+                      className="w-5 h-5 accent-amber-500 cursor-pointer"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1.5">
+                      Google Ad Provider Mode
+                    </label>
+                    <select
+                      value={adMobConfig.provider}
+                      onChange={(e) =>
+                        setAdMobConfig((c) => ({
+                          ...c,
+                          provider: e.target.value as GoogleAdProvider,
+                        }))
+                      }
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs text-white focus:outline-none focus:border-amber-400"
+                    >
+                      <option value="ima_vast">Google IMA Video Ad (Live VAST — Works in Web Browser)</option>
+                      <option value="adsense_h5">Google AdSense H5 Games Rewarded (ca-pub-...)</option>
+                      <option value="gpt_rewarded">Google Ad Manager GPT Rewarded Slot</option>
+                      <option value="android_admob">Android Native AdMob SDK Bridge (ca-app-pub-...)</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-3">
+                    {adMobConfig.provider === 'ima_vast' && (
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Google IMA / DoubleClick VAST Tag URL (https://)
+                        </label>
+                        <input
+                          type="url"
+                          value={adMobConfig.vastTagUrl}
+                          onChange={(e) =>
+                            setAdMobConfig((c) => ({ ...c, vastTagUrl: e.target.value }))
+                          }
+                          placeholder="https://pubads.g.doubleclick.net/gampad/ads?..."
+                          className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                        />
+                      </div>
+                    )}
+
+                    {adMobConfig.provider === 'adsense_h5' && (
+                      <>
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">
+                            Google AdSense Publisher ID
+                          </label>
+                          <input
+                            type="text"
+                            value={adMobConfig.adsenseClientId}
+                            onChange={(e) =>
+                              setAdMobConfig((c) => ({ ...c, adsenseClientId: e.target.value }))
+                            }
+                            placeholder="ca-pub-xxxxxxxxxxxxxxxx"
+                            className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">
+                            AdSense Display Ad Slot ID (data-ad-slot)
+                          </label>
+                          <input
+                            type="text"
+                            value={adMobConfig.adsenseSlotId || ''}
+                            onChange={(e) =>
+                              setAdMobConfig((c) => ({ ...c, adsenseSlotId: e.target.value }))
+                            }
+                            placeholder="1234567890"
+                            className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    {adMobConfig.provider === 'gpt_rewarded' && (
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">
+                          Google Ad Manager GPT Rewarded Unit Path
+                        </label>
+                        <input
+                          type="text"
+                          value={adMobConfig.gptAdUnitPath}
+                          onChange={(e) =>
+                            setAdMobConfig((c) => ({ ...c, gptAdUnitPath: e.target.value }))
+                          }
+                          placeholder="/1234567/rewarded_video_unit"
+                          className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                        />
+                      </div>
+                    )}
+
+                    {adMobConfig.provider === 'android_admob' && (
+                      <>
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">
+                            Google AdMob App ID
+                          </label>
+                          <input
+                            type="text"
+                            value={adMobConfig.appId}
+                            onChange={(e) => setAdMobConfig((c) => ({ ...c, appId: e.target.value }))}
+                            placeholder="ca-app-pub-xxxxxxxxxxxxxxxx~yyyyyyyyyy"
+                            className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">
+                            Google AdMob Rewarded Ad Unit ID
+                          </label>
+                          <input
+                            type="text"
+                            value={adMobConfig.rewardedUnitId}
+                            onChange={(e) =>
+                              setAdMobConfig((c) => ({ ...c, rewardedUnitId: e.target.value }))
+                            }
+                            placeholder="ca-app-pub-xxxxxxxxxxxxxxxx/zzzzzzzzzz"
+                            className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs text-slate-400 mb-1">
+                            AdSense Display Ad Slot ID (Optional Web Fallback · data-ad-slot)
+                          </label>
+                          <input
+                            type="text"
+                            value={adMobConfig.adsenseSlotId || ''}
+                            onChange={(e) =>
+                              setAdMobConfig((c) => ({ ...c, adsenseSlotId: e.target.value }))
+                            }
+                            placeholder="1234567890"
+                            className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                          />
+                        </div>
+                      </>
+                    )}
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Coins Per Ad</label>
+                        <input
+                          type="number"
+                          min={5}
+                          max={200}
+                          value={adMobConfig.rewardCoins}
+                          onChange={(e) =>
+                            setAdMobConfig((c) => ({
+                              ...c,
+                              rewardCoins: Number(e.target.value) || 50,
+                            }))
+                          }
+                          className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-slate-400 mb-1">Daily Ad Limit</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={25}
+                          value={adMobConfig.dailyLimit}
+                          onChange={(e) =>
+                            setAdMobConfig((c) => ({
+                              ...c,
+                              dailyLimit: Number(e.target.value) || 2,
+                            }))
+                          }
+                          className="w-full min-h-[42px] px-3 rounded-xl bg-slate-950 border border-slate-800 text-xs font-mono text-white"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {(() => {
+                    const androidSnippet = `<!-- 1. AndroidManifest.xml -->
+<meta-data
+  android:name="com.google.android.gms.ads.APPLICATION_ID"
+  android:value="${adMobConfig.appId}" />
+
+// 2. MainActivity.kt (WebView + AdMob Rewarded Bridge)
+webView.settings.javaScriptEnabled = true
+webView.settings.domStorageEnabled = true
+webView.addJavascriptInterface(object {
+  @android.webkit.JavascriptInterface
+  fun showRewardedAd(unitId: String): Boolean {
+    val adUnit = if (unitId.isNotEmpty()) unitId else "${adMobConfig.rewardedUnitId}"
+    val latch = java.util.concurrent.CountDownLatch(1)
+    var rewarded = false
+    runOnUiThread {
+      val req = com.google.android.gms.ads.AdRequest.Builder().build()
+      com.google.android.gms.ads.rewarded.RewardedAd.load(
+        this@MainActivity, adUnit, req,
+        object : com.google.android.gms.ads.rewarded.RewardedAdLoadCallback() {
+          override fun onAdLoaded(ad: com.google.android.gms.ads.rewarded.RewardedAd) {
+            ad.show(this@MainActivity) { rewarded = true; latch.countDown() }
+          }
+          override fun onAdFailedToLoad(err: com.google.android.gms.ads.LoadAdError) {
+            latch.countDown()
+          }
+        }
+      )
+    }
+    latch.await(45, java.util.concurrent.TimeUnit.SECONDS)
+    return rewarded
+  }
+}, "AndroidAdMob")
+webView.loadUrl("https://ais-pre-dgq7amsugtlyz5ci26s7ul-498928555866.asia-southeast1.run.app")`;
+
+                    return (
+                      <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 space-y-2.5 text-[11px] text-slate-300">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-semibold text-amber-300">
+                            Android Studio APK Code (Real AdMob Payout)
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => copyText(androidSnippet)}
+                            className="min-h-[30px] px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+                          >
+                            {copiedCode === androidSnippet ? (
+                              <>
+                                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                                Copied
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3.5 h-3.5" />
+                                Copy Code
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <p className="text-slate-400 leading-relaxed">
+                          Browser mein Google AdMob APK SDK nahi chalta; real AdMob earning ke liye is code ko Android Studio WebView app mein paste karein:
+                        </p>
+                        <pre className="p-3 rounded-lg bg-[#070a12] border border-slate-800/80 text-[10px] font-mono text-slate-300 overflow-x-auto max-h-44 leading-relaxed">
+                          {androidSnippet}
+                        </pre>
+                      </div>
+                    );
+                  })()}
+
+                  <button
+                    type="submit"
+                    className="min-h-[44px] px-6 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer"
+                  >
+                    Save Ad Configuration
+                  </button>
+                </form>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
